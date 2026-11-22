@@ -1,0 +1,47 @@
+[package]
+name = "simd-string-from-utf8"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+description = "SIMD-accelerated drop-in replacement for String::from_utf8, built on simdutf8 with a std fallback"
+license = "MIT OR Apache-2.0"
+keywords = ["string", "utf8", "simd", "validation", "no_std"]
+categories = ["no-std", "algorithms", "encoding"]
+repository = "https://github.com/cero/simd-string-from-utf8"
+exclude = ["/fuzz", ".github/"]
+readme = "README.md"
+
+[dependencies]
+simdutf8 = { version = "0.1.5", default-features = false }
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+rand = "0.8"
+
+[features]
+default = ["std"]
+# Runtime CPU-feature detection (x86: SSE2 → SSE4.2 → AVX2 dispatch, as
+# implemented by simdutf8 0.1.5; ARM: NEON detection). Enabled by default;
+# omit via --no-default-features for no_std builds that want compile-time-only
+# kernel selection.
+std = ["simdutf8/std"]
+# When enabled, every SIMD-validated input is re-validated with the std
+# validator and the two verdicts are cross-checked. Intended for testing
+# and downstream integration validation; off by default (adds one full
+# validation pass on every call).
+verify-simd = []
+# Forces the pure-std validation path for every call, regardless of input
+# size. Useful for Miri runs (which cannot execute SIMD intrinsics) and
+# for differential testing against the standard library.
+force-std = []
+
+[[bench]]
+name = "from_utf8"
+harness = false
+
+[profile.bench]
+lto = true
+codegen-units = 1
+
+[package.metadata.docs.rs]
+all-features = true

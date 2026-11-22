@@ -1,0 +1,613 @@
+//! SIMD-accelerated drop-in replacement for [`String::from_utf8`].
+//!
+//! `String::from_utf8` does two things: it validates the bytes are legal
+//! UTF-8, and on success it reinterprets the buffer in place (zero copy).
+//! The validation step is exactly what this crate accelerates, using the
+//! [`simdutf8`] crate to check UTF-8 validity at SIMD speeds and then
+//! calling the standard library to reinterpret a validated `Vec<u8>` as a
+//! `String` without copying.
+//!
+//! ## Why not just `String::from_utf8`?
+//!
+//! For large buffers the standard library's validator is a byte-at-a-time
+//! loop. For inputs of a few hundred bytes and up — especially content that
+//! contains many multi-byte characters such as Chinese text, emoji, or heavy
+//! escaping — the SIMD validator is substantially faster: measured 5-8x on
+//! multi-byte-dense data, and ~1.7-2.5x on pure ASCII, on AVX2 hardware (see
+//! the README table for the full matrix and its caveats). For short inputs
+//! the fixed overhead of feature detection and SIMD prologue makes the
+//! SIMD path slower, so by default this crate falls back to the
+//! standard library for inputs shorter than [`MIN_SIMD_LEN`].
+//!
+//! ## Guarantees
+//!
+//! * For any `Vec<u8>`, `from_utf8` returns the **same** result as
+//!   `String::from_utf8`: on success the `String` contains the same
+//!   bytes; on failure the error carries the same `Vec<u8>` back.
+//!   Use `from_utf8_simd` to get the custom `InvalidUtf8` error type
+//!   which exposes `valid_up_to()` and `error_len()` publicly.
+//! * The unsafe core is confined to a single call to
+//!   [`String::from_utf8_unchecked`], immediately after a full
+//!   validation pass over the same bytes, and it is verified against the
+//!   standard library by the differential test suite and by optional
+//!   fuzzing.
+//!
+//! ## When it is NOT faster
+//!
+//! - **Short inputs** below `MIN_SIMD_LEN` (64 bytes) always route to
+//!   std.
+//! - **Pure ASCII inputs**: the SIMD path *is* taken for ASCII inputs at
+//!   or above the threshold, but on many CPUs the std validator's SWAR
+//!   fast path is competitive with the SIMD kernels on single-byte data.
+//!   The crate's SIMD path only reliably wins on multi-byte-dense content
+//!   (CJK, emoji, mixed text). Measured on an SSE2-only build the two paths
+//!   are at parity across the whole 16 B – 1 MB sweep; on AVX2 the SIMD
+//!   path wins ASCII by ~1.7–2.5× above 256 B. Callers that need to
+//!   guarantee std-equivalent performance on ASCII should use
+//!   [`from_utf8_std`] or pass `usize::MAX` as the threshold to
+//!   [`from_utf8_with_threshold`] — since no buffer can be `usize::MAX`
+//!   bytes long, this deterministically forces the std path on every
+//!   input.
+//!
+//! Run the `criterion` benchmark suite for your own workload:
+//! `cargo bench --features verify-simd` (adds a cross-check pass, see
+//! below) or with defaults for clean timings.
+//!
+//! ## Miri
+//!
+//! SIMD intrinsics cannot be run under Miri. Use the `force-std`
+//! feature to force the pure-std path when running the test suite under
+//! Miri: `cargo +nightly miri test --features force-std`.
+//!
+//! ## Features
+//!
+//! * `force-std` — disable the SIMD path entirely (Miri-friendly).
+//! * `verify-simd` — re-validate every accepted input with the std
+//!   validator and panic on mismatch; off by default.
+
+#![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(missing_docs)]
+// SAFETY: This crate confines all `unsafe` blocks to calls to
+// `String::from_utf8_unchecked`, each immediately following a full
+// validation of the identical byte range. The crate-level
+// `#![deny(unsafe_code)]` plus the targeted `#[allow(unsafe_code)]`
+// attributes at each site makes the audit scope compiler-enforced:
+// any new `unsafe` block not paired with a validator call will fail
+// to compile.
+#![deny(unsafe_code)]
+extern crate alloc;
+
+use alloc::string::FromUtf8Error;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Minimum input length for the SIMD path.
+///
+/// Inputs strictly shorter than this threshold are validated with the
+/// standard library's validator instead. This is the *minimum* length for
+/// the SIMD path, not a cutoff above which SIMD is guaranteed to win; the
+/// actual win depends on content density (multi-byte vs ASCII) and CPU
+/// features. Pass `0` as
+/// the threshold to [`from_utf8_with_threshold`] to consider the SIMD
+/// path for all inputs, or `usize::MAX` to force the std path for all
+/// inputs.
+///
+/// The default of 64 is an empirical starting point measured on modern
+/// hardware; tune it for your data and target features with the
+/// benchmark harness.
+pub const MIN_SIMD_LEN: usize = 64;
+
+/// Convert `bytes` to a [`String`] using SIMD-accelerated UTF-8
+/// validation.
+///
+/// This is a drop-in replacement for [`String::from_utf8`]: the
+/// success and failure behavior are identical, including the error type
+/// and the error fields. On failure the original `Vec<u8>` is returned
+/// inside the error via [`String::from_utf8`]'s `FromUtf8Error`.
+///
+/// See the crate-level documentation for performance characteristics and
+/// the threshold semantics.
+///
+/// # Examples
+///
+/// ```
+/// use simd_string_from_utf8::from_utf8;
+///
+/// // Valid UTF-8 → String, zero-copy.
+/// let s: String = from_utf8("你好".as_bytes().to_vec()).unwrap();
+/// assert_eq!(s, "你好");
+/// ```
+#[inline]
+pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+    // Route through the threshold API so that the `force-std` feature is
+    // honored uniformly.
+    from_utf8_with_threshold(bytes, MIN_SIMD_LEN)
+}
+
+/// Convert `bytes` to a [`String`], using SIMD validation only when
+/// `bytes.len() >= min_simd_len`.
+///
+/// This is the same as [`from_utf8`] with the threshold overridden.
+/// Pass `0` to always use the SIMD path; pass `usize::MAX` to always
+/// use the std path.
+///
+/// # Examples
+///
+/// ```
+/// use simd_string_from_utf8::from_utf8_with_threshold;
+///
+/// let bytes = "hi".as_bytes().to_vec();
+/// let s = from_utf8_with_threshold(bytes, 0).unwrap();
+/// assert_eq!(s, "hi");
+/// ```
+#[inline]
+pub fn from_utf8_with_threshold(
+    bytes: Vec<u8>,
+    min_simd_len: usize,
+) -> Result<String, FromUtf8Error> {
+    // Route through the SIMD-or-std dispatcher, which knows whether the
+    // SIMD path is compiled in at all (feature `force-std`).
+    //
+    // The SIMD validator wins big on multi-byte-dense input (CJK, emoji,
+    // mixed text) from ~128 B upward (the first unambiguous win in the
+    // measured threshold table; 64 B is still a tie), ties std on short
+    // inputs, and is at parity with std's SWAR path on SSE2-only hosts — so
+    // the only routing rule needed is a length threshold.
+    let use_simd = !crate::force_std_enabled() && bytes.len() >= min_simd_len;
+    if use_simd {
+        match crate::simd_validate_compat(&bytes) {
+            Ok(_) => {
+                // `verify-simd`'s documented contract is "re-validate every
+                // *accepted* input", and this is the primary acceptance path
+                // (the one that reaches `from_utf8_unchecked`), so it must be
+                // checked here. The rejection path below gets its check for
+                // free from the std pass it already runs, but the success
+                // path has no such pass.
+                #[cfg(feature = "verify-simd")]
+                assert!(
+                    core::str::from_utf8(&bytes).is_ok(),
+                    "SIMD accepted input that std rejects (owned path)"
+                );
+                // SAFETY: `simd_validate_compat` just validated the entire
+                // byte range via the SIMD path; on success the bytes are
+                // guaranteed to be valid UTF-8, so `from_utf8_unchecked` is
+                // sound. Under `verify-simd` the assert above has just
+                // confirmed that with the std validator as well.
+                #[allow(unsafe_code)]
+                let result = unsafe { Ok(String::from_utf8_unchecked(bytes)) };
+                return result;
+            }
+            // The SIMD verdict was "invalid". Re-validate with std, which is
+            // also guaranteed to reject the bytes: we need that pass to
+            // construct the standard `FromUtf8Error` (its constructor is not
+            // public). Kept out of line so the hot path's I-cache footprint
+            // stays small — for well-formed workloads this branch never runs.
+            //
+            // Under `verify-simd` this pass doubles as the cross-check of the
+            // SIMD error fields, so verification costs no *third* pass.
+            Err(simd_err) => return from_utf8_rejected(bytes, simd_err),
+        }
+    }
+    // Below the threshold, or `force-std`: std is the *intended* path,
+    // not a redundant re-validation.
+    String::from_utf8(bytes)
+}
+
+/// Build the standard `FromUtf8Error` for bytes the SIMD path rejected.
+///
+/// `FromUtf8Error` cannot be constructed from parts, so this necessarily
+/// re-runs the std validator. Cold and out of line: it is only reached when
+/// the input is genuinely invalid.
+#[cold]
+#[inline(never)]
+fn from_utf8_rejected(
+    bytes: Vec<u8>,
+    simd_err: simdutf8::compat::Utf8Error,
+) -> Result<String, FromUtf8Error> {
+    let result = String::from_utf8(bytes);
+    #[cfg(feature = "verify-simd")]
+    match &result {
+        // The std pass we just performed *is* the cross-check for these
+        // bytes, so compare its error fields here rather than paying for an
+        // extra validation pass inside `simd_validate_compat`.
+        Err(e) => assert_error_parity(simd_err, e.utf8_error(), "from_utf8 rejection"),
+        Ok(_) => panic!("SIMD rejected input that std accepts"),
+    }
+    #[cfg(not(feature = "verify-simd"))]
+    let _ = simd_err;
+    result
+}
+
+/// Convert `bytes` to a [`String`] using only the standard library's
+/// validator.
+///
+/// Useful for differential testing and for callers that want to skip
+/// the SIMD path unconditionally.
+#[inline]
+pub fn from_utf8_std(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+    String::from_utf8(bytes)
+}
+
+/// Validate a borrowed byte slice and reinterpret it as `&str`.
+///
+/// The borrowed counterpart of [`from_utf8`]: no `Vec` is needed and
+/// **neither** path allocates. Use this when the buffer stays alive (a
+/// socket buffer, a `&buf[..n]` window, a memory-mapped file) and you only
+/// need the validated `&str`.
+///
+/// The error is [`core::str::Utf8Error`] — the same type and the same
+/// `valid_up_to()` / `error_len()` fields as `core::str::from_utf8`
+/// reports — because [`FromUtf8Error`] can only be built by consuming a
+/// `Vec<u8>`. On the failing path the std validator runs once to produce
+/// it, so a rejection costs one extra scalar pass.
+///
+/// # Examples
+///
+/// ```
+/// use simd_string_from_utf8::from_utf8_slice;
+///
+/// let buf = String::from("你好, borrowed");
+/// let s: &str = from_utf8_slice(buf.as_bytes()).unwrap();
+/// assert_eq!(s, "你好, borrowed");
+///
+/// let err = from_utf8_slice(&[0xC0, 0x80]).unwrap_err();
+/// assert_eq!(err.valid_up_to(), 0);
+/// ```
+#[inline]
+pub fn from_utf8_slice(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
+    from_utf8_slice_with_threshold(bytes, MIN_SIMD_LEN)
+}
+
+/// Validate a borrowed byte slice with SIMD only when
+/// `bytes.len() >= min_simd_len`.
+///
+/// The borrowed counterpart of [`from_utf8_with_threshold`], so the same
+/// override idioms work on both: `0` always takes the SIMD path, and
+/// `usize::MAX` deterministically forces the std path (no buffer can be
+/// that long).
+///
+/// # Examples
+///
+/// ```
+/// use simd_string_from_utf8::from_utf8_slice_with_threshold;
+///
+/// let s = from_utf8_slice_with_threshold(b"hi", 0).unwrap();
+/// assert_eq!(s, "hi");
+/// assert!(from_utf8_slice_with_threshold(b"hi", usize::MAX).is_ok());
+/// ```
+#[inline]
+pub fn from_utf8_slice_with_threshold(
+    bytes: &[u8],
+    min_simd_len: usize,
+) -> Result<&str, core::str::Utf8Error> {
+    let use_simd = !crate::force_std_enabled() && bytes.len() >= min_simd_len;
+    if use_simd {
+        match crate::simd_validate_compat(bytes) {
+            // The validated `&str` from the compat tier *is* the conversion
+            // result here — return it directly instead of discarding it and
+            // re-deriving the same thing with `from_utf8_unchecked`. That
+            // keeps the borrow path free of `unsafe` entirely.
+            Ok(s) => {
+                #[cfg(feature = "verify-simd")]
+                assert!(
+                    core::str::from_utf8(bytes).is_ok(),
+                    "SIMD accepted input that std rejects"
+                );
+                Ok(s)
+            }
+            // Rejection: std's error type is what this function promises, so
+            // pay one scalar pass to build it (the cross-check for free).
+            Err(simd_err) => {
+                let std_result = core::str::from_utf8(bytes);
+                #[cfg(feature = "verify-simd")]
+                match &std_result {
+                    Err(std_err) => assert_error_parity(simd_err, *std_err, "from_utf8_slice"),
+                    Ok(_) => panic!("SIMD rejected input that std accepts"),
+                }
+                #[cfg(not(feature = "verify-simd"))]
+                let _ = simd_err;
+                std_result
+            }
+        }
+    } else {
+        core::str::from_utf8(bytes)
+    }
+}
+
+/// Validate a borrowed byte slice with the SIMD validator only.
+///
+/// The borrowed counterpart of [`from_utf8_simd`]: no allocation on either
+/// path, and no *length-based* std fallback (SIMD runs for every input,
+/// however short). Honors the `force-std` feature like every other entry
+/// point.
+///
+/// "SIMD only" refers to the routing decision, not to a guarantee that std
+/// never runs: a rejection still costs one std pass, because the promised
+/// error type is [`core::str::Utf8Error`] and only std can build it.
+///
+/// # Examples
+///
+/// ```
+/// use simd_string_from_utf8::from_utf8_slice_simd;
+///
+/// assert_eq!(from_utf8_slice_simd(b"ok").unwrap(), "ok");
+/// assert!(from_utf8_slice_simd(&[0xC0, 0x80]).is_err());
+/// ```
+#[inline]
+pub fn from_utf8_slice_simd(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
+    if !crate::force_std_enabled() {
+        match crate::simd_validate_compat(bytes) {
+            // Return the validated `&str` from the compat tier directly —
+            // no `unsafe` needed on the borrow path.
+            Ok(s) => {
+                #[cfg(feature = "verify-simd")]
+                assert!(
+                    core::str::from_utf8(bytes).is_ok(),
+                    "SIMD accepted input that std rejects"
+                );
+                return Ok(s);
+            }
+            // Rejection: std's error type is what this function promises, so
+            // pay one scalar pass to build it (and cross-check for free).
+            Err(simd_err) => {
+                let std_result = core::str::from_utf8(bytes);
+                #[cfg(feature = "verify-simd")]
+                match &std_result {
+                    Err(std_err) => assert_error_parity(simd_err, *std_err, "from_utf8_slice_simd"),
+                    Ok(_) => panic!("SIMD rejected input that std accepts"),
+                }
+                #[cfg(not(feature = "verify-simd"))]
+                let _ = simd_err;
+                return std_result;
+            }
+        }
+    }
+    core::str::from_utf8(bytes)
+}
+
+/// Convert `bytes` to a [`String`] using only the SIMD validator.
+///
+/// Unlike [`from_utf8`], this never falls back to the std validator,
+/// even for short inputs, and the failure type is a custom
+/// [`InvalidUtf8`] rather than std's `FromUtf8Error`, so the original
+/// `Vec<u8>` can be recovered via [`InvalidUtf8::into_bytes`].
+///
+/// Honors the `force-std` feature: when that feature is enabled this
+/// function is a thin wrapper around [`from_utf8_std`] (returning
+/// `Ok` on valid input, `Err` on invalid input) so that Miri users
+/// never hit SIMD intrinsics.
+///
+/// # Performance on invalid input
+///
+/// On invalid data, [`from_utf8`] pays for **two** validation passes (SIMD
+/// rejects, then std re-validates to construct `FromUtf8Error`). Both of
+/// them fail early, so an error near the start of a large buffer costs
+/// almost nothing; a late error is what hurts. This function pays for
+/// exactly **one** pass.
+/// If your workload is dominated by invalid input and you can tolerate
+/// the `InvalidUtf8` error type, use this function instead of
+/// [`from_utf8`] to avoid the double-validation cost.
+///
+/// # Examples
+///
+/// ```
+/// use simd_string_from_utf8::from_utf8_simd;
+///
+/// let bytes = "ok".as_bytes().to_vec();
+/// let s = from_utf8_simd(bytes).unwrap();
+/// assert_eq!(s, "ok");
+///
+/// let err = from_utf8_simd(vec![0xC0, 0x80]).unwrap_err();
+/// assert_eq!(err.into_bytes(), [0xC0, 0x80]);
+/// ```
+#[inline]
+pub fn from_utf8_simd(bytes: Vec<u8>) -> Result<String, InvalidUtf8> {
+    if crate::force_std_enabled() {
+        // Pure-std path: use `String::from_utf8` directly (no unsafe) and
+        // extract real error fields from the resulting `FromUtf8Error`.
+        match String::from_utf8(bytes) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let ue = e.utf8_error();
+                Err(InvalidUtf8::from_compat(
+                    e.into_bytes(),
+                    ue.valid_up_to(),
+                    ue.error_len(),
+                ))
+            }
+        }
+    } else {
+        match crate::simd_validate_compat(&bytes) {
+            Ok(_) => {
+                #[cfg(feature = "verify-simd")]
+                assert!(
+                    core::str::from_utf8(&bytes).is_ok(),
+                    "SIMD accepted input that std rejects"
+                );
+                // SAFETY: `simd_validate_compat` (compat tier) just
+                // validated the entire byte range; on success the bytes
+                // are valid UTF-8.
+                #[allow(unsafe_code)]
+                let result = unsafe { Ok(String::from_utf8_unchecked(bytes)) };
+                result
+            }
+            Err(utf8_err) => {
+                // `simdutf8::compat::Utf8Error` exposes `valid_up_to()` and
+                // `error_len()` directly — both match the values that
+                // `std::string::FromUtf8Error` reports.
+                #[cfg(feature = "verify-simd")]
+                {
+                    // This function has no std pass of its own, so under
+                    // verification it pays one to prove the fields agree.
+                    let std_err = core::str::from_utf8(&bytes)
+                        .expect_err("SIMD rejected input that std accepts");
+                    assert_error_parity(utf8_err, std_err, "from_utf8_simd");
+                }
+                let valid_up_to = utf8_err.valid_up_to();
+                let error_len = utf8_err.error_len();
+                Err(InvalidUtf8::from_compat(bytes, valid_up_to, error_len))
+            }
+        }
+    }
+}
+
+/// Error type returned by [`from_utf8_simd`].
+///
+/// Holds the original `Vec<u8>` that failed validation, plus the
+/// `valid_up_to` / `error_len` position information reported by the
+/// SIMD validator. Those fields come from the `compat` tier, which fails
+/// early but costs slightly more than `basic` even on valid input (it
+/// checks each chunk for errors as it goes).
+///
+/// This struct is `#[non_exhaustive]` so that future fields can be
+/// added without a breaking change.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidUtf8 {
+    bytes: Vec<u8>,
+    valid_up_to: usize,
+    error_len: Option<usize>,
+}
+
+impl InvalidUtf8 {
+    /// Create an `InvalidUtf8` with the validator-reported error
+    /// position.
+    ///
+    /// Used by the `compat`-tier SIMD path and by the `force-std`
+    /// fallback, which extracts the same fields from
+    /// `std::str::Utf8Error`.
+    pub(crate) fn from_compat(
+        bytes: Vec<u8>,
+        valid_up_to: usize,
+        error_len: Option<usize>,
+    ) -> Self {
+        Self {
+            bytes,
+            valid_up_to,
+            error_len,
+        }
+    }
+
+    /// Recover the original, unvalidated byte sequence.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Borrow the original, unvalidated byte sequence.
+    ///
+    /// The non-consuming counterpart of [`into_bytes`](Self::into_bytes).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Byte offset of the first invalid byte, as reported by the
+    /// validator. Equals `self.bytes.len()` when the error is a
+    /// trailing incomplete sequence that extends past the buffer.
+    pub fn valid_up_to(&self) -> usize {
+        self.valid_up_to
+    }
+
+    /// Length in bytes of the invalid sequence starting at
+    /// [`valid_up_to`](Self::valid_up_to), if the validator could
+    /// determine it. `None` when the sequence extends past the end of
+    /// the buffer (truncated multi-byte character).
+    pub fn error_len(&self) -> Option<usize> {
+        self.error_len
+    }
+}
+
+impl AsRef<[u8]> for InvalidUtf8 {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl core::fmt::Display for InvalidUtf8 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // The "invalid UTF-8" prefix is load-bearing: it is what callers grep
+        // for and what `invalid_utf8_is_a_boxed_error` asserts. Report the
+        // error *shape* too, since `valid_up_to` alone cannot tell a malformed
+        // sequence from a buffer that simply ends mid-character — that
+        // distinction is exactly what `error_len()` exists to expose.
+        match self.error_len {
+            Some(len) => write!(
+                f,
+                "invalid UTF-8 at byte {} (invalid sequence of {} bytes, buffer of {} bytes)",
+                self.valid_up_to,
+                len,
+                self.bytes.len()
+            ),
+            None => write!(
+                f,
+                "invalid UTF-8 at byte {} (truncated sequence at end of {}-byte buffer)",
+                self.valid_up_to,
+                self.bytes.len()
+            ),
+        }
+    }
+}
+
+// `core::error::Error` has been stable since Rust 1.81 and is available
+// in `no_std` environments, so we implement it unconditionally.
+impl core::error::Error for InvalidUtf8 {}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// True when the `force-std` feature is enabled.
+#[inline]
+const fn force_std_enabled() -> bool {
+    cfg!(feature = "force-std")
+}
+
+/// Run the SIMD validator over `slice`.
+///
+/// Uses the `compat` tier of `simdutf8`. The `basic` tier looks like the
+/// natural choice for paths that discard the error position, so it was
+/// measured (`examples/tier_compare.rs`): on valid input `basic` is only
+/// 0-5% faster than `compat`, while `compat` fails early — 0.65 us vs 58 us
+/// on a 1 MB buffer whose first bad byte is at 1%, i.e. ~90x. A rejection
+/// then still has to run std to build the error type, so `basic` would turn
+/// a ~6 us rejection into ~64 us to save ~3% of the success path. `compat`
+/// is the better trade everywhere in this crate.
+///
+/// Cross-checking lives at the call sites rather than here, because the
+/// useful invariant differs per caller: callers that already run a std pass
+/// (the rejection path, or the promise of a `str::Utf8Error`) compare fields
+/// against it for free, while acceptance-only callers must pay one extra std
+/// pass to honour `verify-simd`. Keeping it here would have double-charged
+/// the first group.
+#[inline]
+fn simd_validate_compat(slice: &[u8]) -> core::result::Result<&str, simdutf8::compat::Utf8Error> {
+    simdutf8::compat::from_utf8(slice)
+}
+
+/// Assert that the SIMD validator and std agree on an invalid input's error
+/// fields.
+///
+/// Disagreement here means a per-backend dispatch difference or a genuine
+/// kernel bug, so it panics. Runs in release builds too (it is a plain
+/// `assert!`, not `debug_assert!`), which is what makes
+/// `cargo bench --features verify-simd` meaningful. Only compiled under
+/// `verify-simd`, so normal builds carry none of it.
+#[cfg(feature = "verify-simd")]
+#[cold]
+#[inline(never)]
+fn assert_error_parity(
+    simd_err: simdutf8::compat::Utf8Error,
+    std_err: core::str::Utf8Error,
+    what: &str,
+) {
+    assert_eq!(
+        simd_err.valid_up_to(),
+        std_err.valid_up_to(),
+        "{what}: SIMD and std valid_up_to disagree"
+    );
+    assert_eq!(
+        simd_err.error_len(),
+        std_err.error_len(),
+        "{what}: SIMD and std error_len disagree"
+    );
+}

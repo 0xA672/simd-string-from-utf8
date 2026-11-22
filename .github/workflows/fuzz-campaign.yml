@@ -1,0 +1,73 @@
+name: Fuzz campaign
+
+# The differential-parity guarantee (this crate's results match
+# `String::from_utf8` byte for byte) is what the whole crate rests on, and
+# a 30-second smoke test in CI does not establish it. This workflow is the
+# real campaign: it runs for an hour on a weekly schedule, plus on demand.
+on:
+  schedule:
+    # Mondays at 04:17 UTC — off-peak, not on the hour (avoids the
+    # fleet-wide GitHub Actions spike).
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "Fuzz duration in seconds"
+        required: false
+        default: "3600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in sync with the same variable in ci.yml: pinning one line freezes
+  # every nightly job. See the note there.
+  NIGHTLY_TOOLCHAIN: nightly
+
+jobs:
+  campaign:
+    # A long run: allow well over the requested fuzz time for the build.
+    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Keep campaign artifacts separate from the smoke-test cache so a
+          # long run does not get evicted by the frequent short ones.
+          shared-key: fuzz-campaign
+      # cargo-fuzz is a crates.io subcommand, not a rustup component.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ hashFiles('.github/workflows/fuzz-campaign.yml') }}
+      - run: cargo install cargo-fuzz --locked
+      - name: Run the differential fuzz target
+        run: |
+          MAX_TOTAL_TIME="${{ github.event.inputs.max_total_time || '3600' }}"
+          # The job cap is 120 minutes; past ~95 minutes of fuzzing the run
+          # would be killed mid-flight instead of finishing, so clamp
+          # explicitly and say so rather than truncating silently.
+          if [ "$MAX_TOTAL_TIME" -gt 5400 ]; then
+            echo "::warning::max_total_time clamped to 5400s (job timeout is 120m)"
+            MAX_TOTAL_TIME=5400
+          fi
+          cargo fuzz run from_utf8 \
+            -- -dict=fuzz/utf8.dict -max_total_time="$MAX_TOTAL_TIME" \
+               -max_len=1048576 -len_control=0 -timeout=25 \
+               -rss_limit_mb=4096 -print_final_stats=1
+      - name: Upload any crashing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

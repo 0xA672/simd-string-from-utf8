@@ -1,0 +1,4 @@
+# fuzz 产物不应入库
+/fuzz/artifacts
+/fuzz/target
+/fuzz/Cargo.lock

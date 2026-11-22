@@ -1,0 +1,23 @@
+[package]
+name = "simd-string-from-utf8-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+simd-string-from-utf8 = { path = ".." }
+
+# cargo-fuzz requires an explicit `[[bin]]` target: the fuzz targets live in
+# `fuzz_targets/`, which cargo does not auto-discover. Without this section
+# `cargo fuzz run` (and therefore the CI smoke job) fails with "no targets
+# specified in the manifest" before executing a single input.
+[[bin]]
+name = "from_utf8"
+path = "fuzz_targets/from_utf8.rs"
+test = false
+doc = false
+bench = false

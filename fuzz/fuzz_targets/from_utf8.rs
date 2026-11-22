@@ -1,0 +1,104 @@
+#![no_main]
+//! Differential fuzz target: for every input, every public entry point must
+//! agree with std (`String::from_utf8` / `str::from_utf8`) on the outcome, on
+//! the content, and — where the input is invalid — on the error fields. The
+//! threshold dispatcher must agree with std across a sweep of thresholds, and
+//! both the owned and borrowed paths must be zero-copy.
+//!
+//! (`#![no_main]` must precede any outer doc comment: an inner attribute may
+//! not follow one, which is why the module docs are `//!` lines placed after
+//! the attributes.)
+
+use libfuzzer_sys::fuzz_target;
+use simd_string_from_utf8::{
+    from_utf8, from_utf8_simd, from_utf8_slice, from_utf8_slice_simd,
+    from_utf8_slice_with_threshold, from_utf8_with_threshold,
+};
+
+/// Check a borrowed-path result against std, including field parity and the
+/// zero-copy pointer identity (a slice API that copied would defeat its own
+/// purpose, and would mean the unsafe-free path disagrees about identity).
+fn check_slice(got: Result<&str, std::str::Utf8Error>, bytes: &[u8], what: &str) {
+    match (got, std::str::from_utf8(bytes)) {
+        (Ok(g), Ok(e)) => {
+            assert_eq!(g, e, "{what}: content mismatch");
+            if !bytes.is_empty() {
+                assert_eq!(
+                    g.as_ptr(),
+                    bytes.as_ptr(),
+                    "{what}: success was not zero-copy"
+                );
+            }
+        }
+        (Err(g), Err(e)) => {
+            assert_eq!(g.valid_up_to(), e.valid_up_to(), "{what}: valid_up_to");
+            assert_eq!(g.error_len(), e.error_len(), "{what}: error_len");
+        }
+        (g, e) => panic!("{what}: outcome mismatch: got={g:?} std={e:?}"),
+    }
+}
+
+fuzz_target!(|bytes: &[u8]| {
+    let input = bytes.to_vec();
+    let (ptr, len) = (input.as_ptr(), input.len());
+    let ours = from_utf8(input);
+    let std_res = String::from_utf8(bytes.to_vec());
+
+    // Capture the canonical byte form *before* the parity match consumes
+    // `std_res` (a moved-then-borrowed value does not compile, and the fuzz
+    // crate was never actually built until now, so this was latent).
+    let std_bytes: Vec<u8> = match &std_res {
+        Ok(s) => s.as_bytes().to_vec(),
+        Err(e) => e.as_bytes().to_vec(),
+    };
+
+    // (a) drop-in parity: from_utf8 vs String::from_utf8, plus zero-copy.
+    match (ours, std_res) {
+        (Ok(s), Ok(s2)) => {
+            assert_eq!(s, s2, "Ok mismatch");
+            assert_eq!(s.len(), len, "length changed");
+            if len > 0 {
+                assert_eq!(s.as_ptr(), ptr, "success was not zero-copy");
+            }
+        }
+        (Err(e), Err(e2)) => {
+            assert_eq!(e.into_bytes(), e2.into_bytes(), "Err bytes mismatch");
+        }
+        (o, s) => panic!("outcome mismatch: ours={o:?} std={s:?}"),
+    }
+
+    // (b) SIMD-only surface: verdict + field parity vs str::Utf8Error.
+    let std_uerr = std::str::from_utf8(bytes).err();
+    let simd_res = from_utf8_simd(bytes.to_vec());
+    match (&simd_res, &std_uerr) {
+        (Err(e), Some(ue)) => {
+            assert_eq!(e.valid_up_to(), ue.valid_up_to(), "valid_up_to");
+            assert_eq!(e.error_len(), ue.error_len(), "error_len");
+            assert_eq!(e.as_bytes(), bytes, "error must carry the input bytes");
+        }
+        (Ok(_), None) => {}
+        (o, s) => panic!("simd/std outcome mismatch: ours={o:?} std_err={s:?}"),
+    }
+
+    // (c) dispatcher agreement for a sweep of thresholds.
+    for t in [0usize, 1, 16, 64, 256, usize::MAX] {
+        let threshold_res = from_utf8_with_threshold(bytes.to_vec(), t);
+        let threshold_outcome: Vec<u8> = match threshold_res {
+            Ok(s) => s.into_bytes(),
+            Err(e) => e.into_bytes(),
+        };
+        assert_eq!(threshold_outcome, std_bytes, "threshold {t} disagreement");
+    }
+
+    // (d) borrowed surface — the paths that contain no `unsafe`, so they must
+    // be exercised by the fuzzer rather than merely by unit tables.
+    check_slice(from_utf8_slice(bytes), bytes, "from_utf8_slice");
+    check_slice(from_utf8_slice_simd(bytes), bytes, "from_utf8_slice_simd");
+    for t in [0usize, 1, 16, 64, 256, usize::MAX] {
+        check_slice(
+            from_utf8_slice_with_threshold(bytes, t),
+            bytes,
+            "from_utf8_slice_with_threshold",
+        );
+    }
+});
