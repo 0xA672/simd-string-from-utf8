@@ -103,6 +103,39 @@ only clear win was 1 MB CJK (~2.2×). SSE2 does not lose at small sizes, so
 raising the threshold there would buy nothing while making the dispatch
 depend on the host CPU. **The threshold is therefore a constant.**
 
+### Why there is no SWAR tier for the 16–64 B band
+
+The obvious next idea is a third tier: below `MIN_SIMD_LEN`, validate with a
+hand-rolled SWAR kernel on packed `u64` words, since SIMD's prologue is pure
+overhead at that size. That was measured, not assumed
+(`examples/swar_probe.rs`, min-of-N with 64 calls per timing bracket because
+clock resolution exceeds the work in this band):
+
+| size | content | std | SWAR candidate | SWAR speedup |
+|---|---|---|---|---|
+| 16 B | ASCII | 7.4 ns | 6.4 ns | 1.16× |
+| 24 B | ASCII | 8.3 ns | 3.1 ns | 2.72× |
+| 32 B | ASCII | 5.7 ns | 3.5 ns | 1.63× |
+| 64 B | ASCII | 7.3 ns | 7.1 ns | 1.02× |
+| 12 B | CJK | 12.2 ns | 14.8 ns | 0.83× |
+| 24 B | CJK | 25.4 ns | 29.8 ns | 0.85× |
+| 48 B | CJK | 43.4 ns | 67.1 ns | 0.65× |
+| 60 B | CJK | 49.0 ns | 81.0 ns | 0.60× |
+
+Two things kill the idea:
+
+1. **The premise is wrong.** std's `run_utf8_validation` already *is* the SWAR
+   path in this band — it has a word-wide ASCII fast path, inlined into
+   `from_utf8` with no call boundary. A third tier can only add a call.
+2. **It loses where this crate earns its keep.** Multi-byte content is 20–40%
+   *slower* with the candidate, and the ASCII "wins" are within run-to-run
+   noise on this host (16 B measured 1.78× on one run and 1.16× on the next).
+
+So the 16–64 B band stays routed to std. What would change this: a
+classification-based (simdjson-style) SWAR validator rather than an ASCII-skip
+one, which is a large kernel needing the same differential treatment as the
+SIMD path — out of scope for 0.x.
+
 ### Invalid input: two passes, and where they cost
 
 `from_utf8` pays for **two** validation passes when the input is invalid
@@ -208,9 +241,46 @@ cargo fuzz run from_utf8   # differential fuzz against std
 
 | Feature | Description |
 |---|---|
-| `std` (default) | Runtime CPU-feature detection (x86: SSE2 → SSE4.2 → AVX2 dispatch, per simdutf8 0.1.5; ARM: NEON). Disable via `--no-default-features` for no_std builds that want compile-time-only kernel selection. |
-| `force-std` | Disable the SIMD path entirely (Miri-friendly). On no_std targets combine with `--no-default-features`. |
+| `std` (default) | Enables **only** CPU-feature *detection*: simdutf8 then picks SSE2 / SSE4.2 / AVX2 at runtime. The crate itself is `#![no_std] + alloc` either way, so this is not "uses std APIs" — it is "can look at the CPU". |
+| `force-std` | Disable the SIMD path entirely (Miri-friendly). On no_std targets combine with `--no-default-features`. Enabling it alongside `verify-simd` is a no-op (there is no SIMD path left to verify) and the build emits a warning. |
 | `verify-simd` | Re-validate every accepted input with std and cross-check verdicts **and** error fields; panics on disagreement (for testing / downstream integration validation). Off by default. |
+
+## `no_std`: what actually changes, and why the default stays `std`
+
+The crate is `#![no_std]` unconditionally; `alloc` is required for `String`.
+The single thing the `std` feature buys is **runtime kernel selection**, and
+that turns out to decide whether the crate wins at all:
+
+| build | kernel actually used | measured speedup vs std |
+|---|---|---|
+| default (`std`) | AVX2 on this host, chosen at runtime | 1.7–2.5× ASCII, 5–8× multi-byte |
+| `--no-default-features` | chosen at *compile* time from target features; SSE2 on a generic `x86-64` target | **≈ parity** (0.69–2.23×, mostly ~1.0) |
+
+So flipping the default to `no_std` would take the common case — an ordinary
+`x86-64` build — from "5–8× on multi-byte text" to "the same speed as std",
+and buy nothing for the minority who can already opt out with one line. **The
+default therefore stays `std`**, which is also the ecosystem convention for
+optional-std crates.
+
+If you must drop std, you can mostly recover the win by telling the compiler
+which CPU you target:
+
+```bash
+# runtime detection is gone, so pin the kernel at compile time:
+RUSTFLAGS="-C target-feature=+avx2" cargo build --no-default-features
+# ... or, for a binary you will only run on the build machine:
+RUSTFLAGS="-C target-cpu=native" cargo build --no-default-features
+```
+
+On `aarch64` this is a non-issue: simdutf8 selects NEON at compile time
+automatically (since Rust 1.61), so no_std builds on Apple Silicon or ARM
+servers get the fast kernel without extra flags.
+
+One caveat that bites in practice: Cargo unifies features across the graph. If
+*any* crate in your dependency tree enables this crate's `std` feature, it is
+on for the whole build — so a transitive dependency can quietly undo a
+`default-features = false`. Verify with `cargo tree -e features -i
+simd-string-from-utf8` before shipping a no_std target.
 
 ## Non-goals
 
@@ -230,7 +300,10 @@ cargo fuzz run from_utf8   # differential fuzz against std
   with its own differential tests, not a 0.1 promise.
 - **No AVX-512 yet, and not by choice.** simdutf8 0.1.5 dispatches
   SSE2/SSE4.2/AVX2 only; its AVX-512 kernel lives on upstream master and
-  needs Rust ≥ 1.89, which conflicts with this crate's MSRV 1.81. When a
+  needs Rust ≥ 1.89, which conflicts with this crate's MSRV 1.81. Note that a
+  feature-gated wiring is not possible today even in principle: 0.1.5's
+  feature list is `aarch64_neon`, `aarch64_neon_prefetch`, `default`, `hints`,
+  `public_imp`, `std` — there is no `avx512` feature to enable. When a
   release ships it: raise MSRV, add an AVX-512 host to CI, and re-measure
   before changing any performance claim here — an AVX-512 kernel can be
   *slower* than AVX2 on some multi-byte mixes, and this README only prints

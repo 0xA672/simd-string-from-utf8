@@ -151,6 +151,16 @@ jobs:
         with:
           toolchain: ${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }}
           components: miri
+      # Miri only exists on nightly; a maintainer setting the repository
+      # variable to `stable` would otherwise fail deep inside the miri step
+      # with a message that does not name the real cause.
+      - name: Check NIGHTLY_TOOLCHAIN is a nightly channel
+        run: |
+          TC="${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }}"
+          case "$TC" in
+            nightly|nightly-*) ;;
+            *) echo "::error::NIGHTLY_TOOLCHAIN must be 'nightly' or a dated nightly (e.g. nightly-2026-11-01), got '$TC'"; exit 1 ;;
+          esac
       - uses: Swatinem/rust-cache@v2
       # Miri cannot execute SIMD intrinsics; force-std is required.
       - run: cargo +${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }} miri test --features force-std
@@ -169,6 +179,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }}
+      # cargo-fuzz builds with -Zsanitizer, so a non-nightly channel fails
+      # with an error that never mentions NIGHTLY_TOOLCHAIN.
+      - name: Check NIGHTLY_TOOLCHAIN is a nightly channel
+        run: |
+          TC="${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }}"
+          case "$TC" in
+            nightly|nightly-*) ;;
+            *) echo "::error::NIGHTLY_TOOLCHAIN must be 'nightly' or a dated nightly (e.g. nightly-2026-11-01), got '$TC'"; exit 1 ;;
+          esac
       - uses: Swatinem/rust-cache@v2
         with:
           # Separate cache so the frequent 30-second smoke run cannot evict
@@ -176,17 +195,34 @@ jobs:
           shared-key: fuzz-smoke
       # `cargo-fuzz` is a cargo subcommand from crates.io, NOT a rustup
       # component: `components: cargo-fuzz` makes rustup fail the step.
+      #
+      # Set repository variable CARGO_FUZZ_VERSION (e.g. "0.13.1") to pin it;
+      # left empty, `cargo install` tracks the latest release and the cached
+      # binary is reused until the cache is evicted. A mid-week cargo-fuzz
+      # release is the same hazard as a mid-week nightly, so pin it once a
+      # version has proven good on the fuzz jobs.
       - uses: actions/cache@v4
+        id: fuzzcache
         with:
           path: ~/.cargo/bin/cargo-fuzz
-          key: cargo-fuzz-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
-      - run: cargo install cargo-fuzz --locked
+          key: cargo-fuzz-${{ runner.os }}-${{ vars.CARGO_FUZZ_VERSION || 'latest' }}
+      - if: steps.fuzzcache.outputs.cache-hit != 'true'
+        run: |
+          if [ -n "${{ vars.CARGO_FUZZ_VERSION }}" ]; then
+            cargo install cargo-fuzz --locked --version "${{ vars.CARGO_FUZZ_VERSION }}"
+          else
+            cargo install cargo-fuzz --locked
+          fi
       # Everything after `--` goes to libFuzzer; `-dict` is a libFuzzer flag
       # and cargo-fuzz's own argument parser rejects it before the separator.
+      # `-len_control=0` makes libFuzzer start at `-max_len` immediately: with
+      # a 30-second budget the default length controller never ramps up, so
+      # without this the smoke test would fuzz far smaller inputs than it
+      # claims — and multi-chunk kernels are where per-chunk bugs live.
       - run: >-
           cargo fuzz run from_utf8
           -- -dict=fuzz/utf8.dict -max_total_time=30 -max_len=4096
-          -rss_limit_mb=4096
+          -len_control=0 -rss_limit_mb=4096
       - name: Upload the crashing input
         # A crash found here would otherwise vanish with the runner, leaving
         # only "reproduce it by re-running" as a bug report.
@@ -205,6 +241,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # `audit-check` audits the *resolved* graph in Cargo.lock. This crate
+      # commits its lockfile (benchmarks, fuzz targets and examples all pin
+      # versions), so the audit is meaningful — but only while the lockfile
+      # still matches Cargo.toml. `--locked` makes that a hard failure instead
+      # of a silently stale advisory scan.
+      - run: cargo metadata --locked --format-version 1 > /dev/null
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}

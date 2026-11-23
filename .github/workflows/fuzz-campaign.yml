@@ -45,14 +45,31 @@ jobs:
           # long run does not get evicted by the frequent short ones.
           shared-key: fuzz-campaign
       # cargo-fuzz is a crates.io subcommand, not a rustup component.
+      # Pin via repository variable CARGO_FUZZ_VERSION; empty tracks latest.
       - uses: actions/cache@v4
+        id: fuzzcache
         with:
           path: ~/.cargo/bin/cargo-fuzz
-          key: cargo-fuzz-${{ runner.os }}-${{ hashFiles('.github/workflows/fuzz-campaign.yml') }}
-      - run: cargo install cargo-fuzz --locked
+          key: cargo-fuzz-${{ runner.os }}-${{ vars.CARGO_FUZZ_VERSION || 'latest' }}
+      - if: steps.fuzzcache.outputs.cache-hit != 'true'
+        run: |
+          if [ -n "${{ vars.CARGO_FUZZ_VERSION }}" ]; then
+            cargo install cargo-fuzz --locked --version "${{ vars.CARGO_FUZZ_VERSION }}"
+          else
+            cargo install cargo-fuzz --locked
+          fi
       - name: Run the differential fuzz target
         run: |
           MAX_TOTAL_TIME="${{ github.event.inputs.max_total_time || '3600' }}"
+          # `workflow_dispatch` inputs are strings and may be anything; a
+          # value like "1h" would otherwise blow up inside `[ ... -gt ... ]`
+          # with "integer expression expected" and no hint about the cause.
+          case "$MAX_TOTAL_TIME" in
+            ''|*[!0-9]*)
+              echo "::error::max_total_time must be a whole number of seconds, got '$MAX_TOTAL_TIME'"
+              exit 1
+              ;;
+          esac
           # The job cap is 120 minutes; past ~95 minutes of fuzzing the run
           # would be killed mid-flight instead of finishing, so clamp
           # explicitly and say so rather than truncating silently.

@@ -70,11 +70,26 @@
 #![warn(missing_docs)]
 // SAFETY: This crate confines all `unsafe` blocks to calls to
 // `String::from_utf8_unchecked`, each immediately following a full
-// validation of the identical byte range. The crate-level
-// `#![deny(unsafe_code)]` plus the targeted `#[allow(unsafe_code)]`
-// attributes at each site makes the audit scope compiler-enforced:
-// any new `unsafe` block not paired with a validator call will fail
-// to compile.
+// validation of the identical byte range (the borrowed paths need no
+// `unsafe` at all, because `simdutf8` already hands back a `&str`).
+//
+// What is actually enforced, and by what:
+//
+// * `#![deny(unsafe_code)]` here means a new `unsafe` block is a compile
+//   error *unless* it also carries a targeted `#[allow(unsafe_code)]`.
+//   `deny` is overridable, so this alone is a speed bump, not a proof.
+// * `forbid(unsafe_code)` would be a proof — it cannot be overridden — but
+//   a crate that contains *any* `unsafe` cannot use it: moving the block
+//   into a submodule with its own `#![allow(unsafe_code)]` fails with
+//   E0453 ("allow(unsafe_code) incompatible with previous forbid"). That
+//   was verified against rustc, not assumed. The alternatives would be a
+//   separate workspace crate purely to hold two call sites, which this
+//   crate is not worth.
+// * The real enforcement is therefore `tests/unsafe_audit.rs`, which
+//   `include_str!`s every source file and fails if the number of `unsafe`
+//   blocks or `#[allow(unsafe_code)]` attributes changes. It runs on every
+//   `cargo test` and under Miri, so adding a third site breaks CI loudly
+//   instead of silently widening the audit scope.
 #![deny(unsafe_code)]
 extern crate alloc;
 
@@ -141,6 +156,11 @@ pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
 /// let s = from_utf8_with_threshold(bytes, 0).unwrap();
 /// assert_eq!(s, "hi");
 /// ```
+/// `#[inline]` here is load-bearing, not decoration: `from_utf8` calls this
+/// with `MIN_SIMD_LEN` as a constant, and inlining is what lets LLVM fold
+/// `bytes.len() >= min_simd_len` into a single compare on the hot dispatch
+/// path. A caller passing a runtime threshold keeps the dynamic compare, which
+/// is expected.
 #[inline]
 pub fn from_utf8_with_threshold(
     bytes: Vec<u8>,
@@ -154,6 +174,12 @@ pub fn from_utf8_with_threshold(
     // measured threshold table; 64 B is still a tie), ties std on short
     // inputs, and is at parity with std's SWAR path on SSE2-only hosts — so
     // the only routing rule needed is a length threshold.
+    //
+    // Deliberately no early `bytes.is_empty()` fast path: `String::from_utf8`
+    // on an empty `Vec` preserves its capacity (`Vec::with_capacity(64)`
+    // truncated to length 0 keeps that allocation), whereas `String::new()`
+    // would silently drop it. Verified, not assumed — the nanosecond saved is
+    // not worth handing callers back a deallocated buffer they had sized.
     let use_simd = !crate::force_std_enabled() && bytes.len() >= min_simd_len;
     if use_simd {
         match crate::simd_validate_compat(&bytes) {
@@ -197,9 +223,17 @@ pub fn from_utf8_with_threshold(
 /// Build the standard `FromUtf8Error` for bytes the SIMD path rejected.
 ///
 /// `FromUtf8Error` cannot be constructed from parts, so this necessarily
-/// re-runs the std validator. Cold and out of line: it is only reached when
-/// the input is genuinely invalid.
-#[cold]
+/// re-runs the std validator.
+///
+/// `#[inline(never)]` keeps the second pass out of the hot caller's inlined
+/// footprint, which is the structural reason for the split. Deliberately
+/// **not** `#[cold]`: that would also mark the call site as
+/// predicted-not-taken, which is right for the valid-heavy workloads this
+/// crate targets but wrong for every call in the invalid-heavy ones (a log
+/// scrubber, a JSON parser meeting malformed input) — and the `error_position`
+/// benchmark rows exist precisely because that mix is real. Branch
+/// predictability here is workload-dependent, so no hint is better than a
+/// misleading one.
 #[inline(never)]
 fn from_utf8_rejected(
     bytes: Vec<u8>,
@@ -366,6 +400,125 @@ pub fn from_utf8_slice_simd(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> 
     core::str::from_utf8(bytes)
 }
 
+/// Validate a borrowed byte slice in a **single** pass, reporting the error
+/// position without going through std.
+///
+/// [`from_utf8_slice_simd`] promises [`core::str::Utf8Error`], which only std
+/// can construct — so on rejection it pays one extra (fail-early) validation
+/// pass. This function takes the other trade: the error type is
+/// [`SliceInvalidUtf8`], which carries the same `valid_up_to()` /
+/// `error_len()` fields straight from the SIMD validator, so a rejection costs
+/// one pass total instead of two.
+///
+/// The bytes are borrowed either way, so no allocation happens on any path.
+/// Choose by workload: valid-heavy or position-insensitive callers want
+/// [`from_utf8_slice_simd`] (std's error type composes with existing code);
+/// invalid-heavy callers want this one.
+///
+/// # Examples
+///
+/// ```
+/// use simd_string_from_utf8::from_utf8_slice_simd_single_pass;
+///
+/// assert_eq!(from_utf8_slice_simd_single_pass(b"ok").unwrap(), "ok");
+///
+/// let err = from_utf8_slice_simd_single_pass(&[0x41, 0xED, 0xA0, 0x80]).unwrap_err();
+/// assert_eq!(err.valid_up_to(), 1); // the lone `A` is fine, the surrogate is not
+/// // `ED` only allows 0x80..=0x9F next (to exclude surrogates), so the very
+/// // next byte is already wrong and the bad sequence is 1 byte long.
+/// assert_eq!(err.error_len(), Some(1));
+/// ```
+#[inline]
+pub fn from_utf8_slice_simd_single_pass(bytes: &[u8]) -> Result<&str, SliceInvalidUtf8> {
+    if crate::force_std_enabled() {
+        // No SIMD path compiled in; std is still exactly one pass.
+        return core::str::from_utf8(bytes)
+            .map_err(|e| SliceInvalidUtf8::new(e.valid_up_to(), e.error_len()));
+    }
+
+    match crate::simd_validate_compat(bytes) {
+        // `simdutf8`'s `Ok(&str)` already is the conversion: no `unsafe`.
+        Ok(s) => {
+            #[cfg(feature = "verify-simd")]
+            assert!(
+                core::str::from_utf8(bytes).is_ok(),
+                "SIMD accepted input that std rejects (slice single-pass)"
+            );
+            Ok(s)
+        }
+        Err(simd_err) => {
+            #[cfg(feature = "verify-simd")]
+            {
+                let std_err =
+                    core::str::from_utf8(bytes).expect_err("SIMD rejected input that std accepts");
+                assert_error_parity(simd_err, std_err, "from_utf8_slice_simd_single_pass");
+            }
+            Err(SliceInvalidUtf8::new(
+                simd_err.valid_up_to(),
+                simd_err.error_len(),
+            ))
+        }
+    }
+}
+
+/// Error returned by [`from_utf8_slice_simd_single_pass`].
+///
+/// The borrowed counterpart of [`InvalidUtf8`]: identical position
+/// information, but the bytes are not owned (the caller still has the slice).
+///
+/// Deliberately not `#[non_exhaustive]`-free: it is, so more position detail
+/// can be added later without a breaking change.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceInvalidUtf8 {
+    valid_up_to: usize,
+    error_len: Option<usize>,
+}
+
+impl SliceInvalidUtf8 {
+    /// Construct from validator-reported fields.
+    pub(crate) fn new(valid_up_to: usize, error_len: Option<usize>) -> Self {
+        Self {
+            valid_up_to,
+            error_len,
+        }
+    }
+
+    /// Byte offset of the first invalid byte.
+    ///
+    /// Equals the slice length when the error is a trailing incomplete
+    /// sequence that extends past the buffer.
+    pub fn valid_up_to(&self) -> usize {
+        self.valid_up_to
+    }
+
+    /// Length in bytes of the invalid sequence starting at
+    /// [`valid_up_to`](Self::valid_up_to), when the validator could determine
+    /// it. `None` for a sequence truncated by the end of the buffer.
+    pub fn error_len(&self) -> Option<usize> {
+        self.error_len
+    }
+}
+
+impl core::fmt::Display for SliceInvalidUtf8 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.error_len {
+            Some(len) => write!(
+                f,
+                "invalid UTF-8 at byte {} (invalid sequence of {} bytes)",
+                self.valid_up_to, len
+            ),
+            None => write!(
+                f,
+                "invalid UTF-8 at byte {} (truncated sequence at end of buffer)",
+                self.valid_up_to
+            ),
+        }
+    }
+}
+
+impl core::error::Error for SliceInvalidUtf8 {}
+
 /// Convert `bytes` to a [`String`] using only the SIMD validator.
 ///
 /// Unlike [`from_utf8`], this never falls back to the std validator,
@@ -389,6 +542,15 @@ pub fn from_utf8_slice_simd(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> 
 /// the `InvalidUtf8` error type, use this function instead of
 /// [`from_utf8`] to avoid the double-validation cost.
 ///
+/// # Performance on short inputs
+///
+/// There is no length-based fallback here: SIMD runs for every input,
+/// however short. Below roughly [`MIN_SIMD_LEN`] the SIMD prologue and the
+/// runtime feature check dominate, and this function is measurably *slower*
+/// than [`String::from_utf8`] — measured 0.8-0.9x at 4-16 B on AVX2 hardware
+/// (see the README's short-input table). If you cannot guarantee that inputs
+/// are large, prefer [`from_utf8`], which routes short buffers to std.
+///
 /// # Examples
 ///
 /// ```
@@ -404,18 +566,11 @@ pub fn from_utf8_slice_simd(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> 
 #[inline]
 pub fn from_utf8_simd(bytes: Vec<u8>) -> Result<String, InvalidUtf8> {
     if crate::force_std_enabled() {
-        // Pure-std path: use `String::from_utf8` directly (no unsafe) and
-        // extract real error fields from the resulting `FromUtf8Error`.
+        // Pure-std path: no `unsafe`, and the conversion into `InvalidUtf8`
+        // is the public `From` impl rather than duplicated field plumbing.
         match String::from_utf8(bytes) {
             Ok(s) => Ok(s),
-            Err(e) => {
-                let ue = e.utf8_error();
-                Err(InvalidUtf8::from_compat(
-                    e.into_bytes(),
-                    ue.valid_up_to(),
-                    ue.error_len(),
-                ))
-            }
+            Err(e) => Err(e.into()),
         }
     } else {
         match crate::simd_validate_compat(&bytes) {
@@ -516,6 +671,27 @@ impl InvalidUtf8 {
         self.error_len
     }
 }
+
+impl From<FromUtf8Error> for InvalidUtf8 {
+    /// Convert std's error into this crate's, preserving position fields.
+    ///
+    /// Bridges the two halves of the API: a caller that has an
+    /// `InvalidUtf8` from [`from_utf8_simd`] and one that has a
+    /// `FromUtf8Error` from [`from_utf8`] can funnel both into one error
+    /// type (e.g. with `?` and a single `impl From` chain).
+    fn from(e: FromUtf8Error) -> Self {
+        let utf8_err = e.utf8_error();
+        Self::from_compat(e.into_bytes(), utf8_err.valid_up_to(), utf8_err.error_len())
+    }
+}
+
+// NOTE for future contributors: the reverse conversion
+// (`From<InvalidUtf8> for FromUtf8Error`) is **impossible** in this crate.
+// `FromUtf8Error` has no public constructor — only accessors
+// (`as_bytes`, `into_bytes`, `utf8_error`) — so std would have to expose one.
+// That is also why `from_utf8_rejected` has to re-run the std validator on
+// rejection instead of rebuilding the error from the SIMD error position. Do
+// not spend time trying to encode it by transmuting the layout.
 
 impl AsRef<[u8]> for InvalidUtf8 {
     fn as_ref(&self) -> &[u8] {

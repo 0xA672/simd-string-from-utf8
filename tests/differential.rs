@@ -6,7 +6,8 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use simd_string_from_utf8::{
     from_utf8, from_utf8_simd, from_utf8_slice, from_utf8_slice_simd,
-    from_utf8_slice_with_threshold, from_utf8_std, from_utf8_with_threshold, MIN_SIMD_LEN,
+    from_utf8_slice_simd_single_pass, from_utf8_slice_with_threshold, from_utf8_std,
+    from_utf8_with_threshold, MIN_SIMD_LEN,
 };
 use std::string::String;
 
@@ -53,6 +54,38 @@ fn assert_slice_agrees_with_std(bytes: &[u8], label: &str) {
             bytes,
             &format!("{label} (slice threshold {t})"),
         );
+    }
+
+    // The single-pass variant returns its own position type instead of std's
+    // `Utf8Error`, so compare its fields directly (and its zero-copy
+    // identity) against std.
+    match (
+        from_utf8_slice_simd_single_pass(bytes),
+        std::str::from_utf8(bytes),
+    ) {
+        (Ok(g), Ok(e)) => {
+            assert_eq!(g, e, "{label}: single-pass content differs from std");
+            if !bytes.is_empty() {
+                assert_eq!(
+                    g.as_ptr(),
+                    bytes.as_ptr(),
+                    "{label}: single-pass success was not zero-copy"
+                );
+            }
+        }
+        (Err(g), Err(e)) => {
+            assert_eq!(
+                g.valid_up_to(),
+                e.valid_up_to(),
+                "{label}: single-pass valid_up_to differs"
+            );
+            assert_eq!(
+                g.error_len(),
+                e.error_len(),
+                "{label}: single-pass error_len differs"
+            );
+        }
+        (g, e) => panic!("{label}: single-pass/std outcome mismatch: got={g:?} std={e:?}"),
     }
 }
 
@@ -339,6 +372,11 @@ fn boundary_codepoints_valid() {
             *bytes,
             "SIMD path zero-copy violated: {label}"
         );
+        // The borrowed entry points are the third of the API surface, and the
+        // safety-critical vectors in this table used to reach only the owned
+        // ones. `assert_slice_agrees_with_std` sweeps all three borrowed
+        // entry points across six thresholds and asserts pointer identity.
+        assert_slice_agrees_with_std(bytes, label);
     }
 }
 
@@ -544,6 +582,24 @@ fn property_spliced_utf8() {
                 buf.insert(pos, rng.gen());
             }
         }
+        // Delete 1-2 bytes: produces a truncated multi-byte sequence at an
+        // *interior* position, an error shape insertion rarely generates.
+        if !buf.is_empty() && rng.gen_bool(0.15) {
+            for _ in 0..rng.gen_range(1..=2) {
+                if buf.is_empty() {
+                    break;
+                }
+                let pos = rng.gen_range(0..buf.len());
+                buf.remove(pos);
+            }
+        }
+        // Swap two adjacent bytes: can turn one valid multi-byte character
+        // into a *different valid* one, so this tests content parity rather
+        // than verdict parity — the case a verdict-only check would miss.
+        if buf.len() >= 2 && rng.gen_bool(0.10) {
+            let pos = rng.gen_range(0..buf.len() - 1);
+            buf.swap(pos, pos + 1);
+        }
         // Occasionally land exactly on the dispatch threshold: `bytes.len() >=
         // MIN_SIMD_LEN` is the crate's only routing decision, so the property
         // test must exercise both sides of it rather than whichever side the
@@ -718,6 +774,70 @@ fn invalid_utf8_is_a_boxed_error() {
     assert!(msg.contains("invalid UTF-8"), "unexpected Display: {msg}");
 }
 
+#[test]
+fn invalid_utf8_as_bytes_and_as_ref() {
+    let bad: Vec<u8> = vec![0xC0, 0x80, 0xFF];
+    let err = from_utf8_simd(bad.clone()).expect_err("overlong + 0xFF must fail");
+
+    // Borrowing accessor, then the AsRef path: both must expose the original
+    // bytes *without* consuming the error (a refactor that took `self` by
+    // value would fail to compile here, which is the point).
+    assert_eq!(err.as_bytes(), &bad[..]);
+    assert_eq!(AsRef::<[u8]>::as_ref(&err), &bad[..]);
+    assert_eq!(err.into_bytes(), bad);
+}
+
+#[test]
+fn display_reports_truncated_sequence_shape() {
+    // A truncated 4-byte sequence at end-of-buffer: `error_len()` is `None`,
+    // which selects the other `Display` arm than the one
+    // `simd_only_error_type_carries_bytes` covers.
+    let bad: Vec<u8> = vec![0xF0, 0x9F, 0x98];
+    let err = from_utf8_simd(bad.clone()).expect_err("truncated sequence must fail");
+    assert_eq!(
+        err.error_len(),
+        None,
+        "truncated sequence reports no length"
+    );
+
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("truncated"),
+        "Display must name the truncation, got: {msg}"
+    );
+    assert!(
+        msg.contains(&bad.len().to_string()),
+        "Display must mention the buffer size, got: {msg}"
+    );
+}
+
+#[test]
+fn from_utf8_error_converts_into_invalid_utf8() {
+    // The `From<FromUtf8Error>` bridge: same buffer, same position fields,
+    // reachable from the owned std API without going through SIMD.
+    let bad: Vec<u8> = vec![0x41, 0xED, 0xA0, 0x80];
+    let std_err = <String as TryFrom<Vec<u8>>>::try_from(bad.clone())
+        .err()
+        .expect("surrogate bytes must fail");
+    let expected = (0usize, None::<usize>);
+    let std_fields = (
+        std_err.utf8_error().valid_up_to(),
+        std_err.utf8_error().error_len(),
+    );
+
+    let converted: simd_string_from_utf8::InvalidUtf8 = std_err.into();
+    assert_eq!(converted.as_bytes(), &bad[..]);
+    assert_eq!(
+        (converted.valid_up_to(), converted.error_len()),
+        std_fields,
+        "From<FromUtf8Error> must preserve the position fields"
+    );
+    assert_ne!(
+        std_fields, expected,
+        "test input should fail at a nonzero offset"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Borrowed-path coverage. `from_utf8_slice` hard-codes `MIN_SIMD_LEN`, so the
 // 63/64/65 switchover has to be pinned there specifically, and
@@ -803,6 +923,19 @@ fn slice_property_spliced_utf8() {
                 let pos = rng.gen_range(0..buf.len());
                 buf.insert(pos, rng.gen());
             }
+        }
+        if !buf.is_empty() && rng.gen_bool(0.15) {
+            for _ in 0..rng.gen_range(1..=2) {
+                if buf.is_empty() {
+                    break;
+                }
+                let pos = rng.gen_range(0..buf.len());
+                buf.remove(pos);
+            }
+        }
+        if buf.len() >= 2 && rng.gen_bool(0.10) {
+            let pos = rng.gen_range(0..buf.len() - 1);
+            buf.swap(pos, pos + 1);
         }
         if rng.gen_bool(0.1) && buf.len() < MIN_SIMD_LEN {
             buf.resize(MIN_SIMD_LEN, b'a');

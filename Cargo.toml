@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 keywords = ["string", "utf8", "simd", "validation", "no_std"]
 categories = ["no-std", "algorithms", "encoding"]
 repository = "https://github.com/cero/simd-string-from-utf8"
-exclude = ["/fuzz", ".github/"]
+exclude = ["/fuzz", ".github/", ".atomcode/"]
 readme = "README.md"
 
 [dependencies]
@@ -20,15 +20,29 @@ rand = "0.8"
 
 [features]
 default = ["std"]
-# Runtime CPU-feature detection (x86: SSE2 → SSE4.2 → AVX2 dispatch, as
-# implemented by simdutf8 0.1.5; ARM: NEON detection). Enabled by default;
-# omit via --no-default-features for no_std builds that want compile-time-only
-# kernel selection.
+# NOTE: the crate is `#![no_std]` + `alloc` unconditionally; this feature
+# controls ONLY CPU-feature detection (simdutf8 then selects SSE2 / SSE4.2 /
+# AVX2 at runtime) and therefore whether std gets linked.
+#
+# Measured: without it, simdutf8 selects the kernel at compile time from the
+# target features, which on a generic x86-64 target means the SSE2 kernel —
+# and the SSE2 kernel is at parity with std (0.69-2.23x, mostly ~1.0) whereas
+# AVX2 is 1.7-2.5x on ASCII and 5-8x on multi-byte text. So the default stays
+# `std`: flipping it would remove the crate's entire benefit for the common
+# x86-64 build. no_std users can recover most of the win with
+# `RUSTFLAGS="-C target-feature=+avx2"` (see README).
 std = ["simdutf8/std"]
-# When enabled, every SIMD-validated input is re-validated with the std
-# validator and the two verdicts are cross-checked. Intended for testing
-# and downstream integration validation; off by default (adds one full
-# validation pass on every call).
+# When enabled, every accepted input is re-validated with the std validator
+# and the two verdicts + error fields are cross-checked. Intended for testing
+# and downstream integration validation; off by default (adds one validation
+# pass per call, plus one on the rejection path where the std pass is reused
+# as the cross-check).
+#
+# Combining this with `force-std` is a no-op — force-std removes the SIMD path,
+# leaving nothing to verify — and build.rs emits a `cargo::warning` for it.
+# It is deliberately NOT a `compile_error!`: this project's own matrix is
+# `--all-features` (clippy/doc/test) and docs.rs builds with all features, so a
+# hard error would break the tooling rather than protect a user.
 verify-simd = []
 # Forces the pure-std validation path for every call, regardless of input
 # size. Useful for Miri runs (which cannot execute SIMD intrinsics) and

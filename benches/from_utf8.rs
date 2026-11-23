@@ -101,7 +101,15 @@ fn buffer_for(content: &str, size: usize) -> Vec<u8> {
         "cjk" => (gen_cjk(size), true),
         "emoji" => (gen_emoji(size), true),
         "mixed" => (gen_mixed(size), true),
-        _ => (gen_invalid_at(size, 0.5), false),
+        "invalid" => (gen_invalid_at(size, 0.5), false),
+        // A typo'd content name used to fall into the `invalid` arm and
+        // silently benchmark the wrong thing — the exact failure mode the
+        // `assert_valid` / `assert_invalid` guards exist to prevent, but they
+        // can only fire once the right generator has run.
+        other => panic!(
+            "unknown content kind {other:?}: add it to `buffer_for` and to the \
+             `contents` list, or fix the typo"
+        ),
     };
     // Verified exactly once, outside every timed closure.
     if valid {

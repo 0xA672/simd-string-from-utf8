@@ -12,7 +12,7 @@
 use libfuzzer_sys::fuzz_target;
 use simd_string_from_utf8::{
     from_utf8, from_utf8_simd, from_utf8_slice, from_utf8_slice_simd,
-    from_utf8_slice_with_threshold, from_utf8_with_threshold,
+    from_utf8_slice_simd_single_pass, from_utf8_slice_with_threshold, from_utf8_with_threshold,
 };
 
 /// Check a borrowed-path result against std, including field parity and the
@@ -100,5 +100,24 @@ fuzz_target!(|bytes: &[u8]| {
             bytes,
             "from_utf8_slice_with_threshold",
         );
+    }
+
+    // (e) the single-pass borrowed API: its own position type must still
+    // agree with std field-for-field, and success must stay zero-copy.
+    match (
+        from_utf8_slice_simd_single_pass(bytes),
+        std::str::from_utf8(bytes),
+    ) {
+        (Ok(g), Ok(e)) => {
+            assert_eq!(g, e, "single-pass content mismatch");
+            if !bytes.is_empty() {
+                assert_eq!(g.as_ptr(), bytes.as_ptr(), "single-pass not zero-copy");
+            }
+        }
+        (Err(g), Err(e)) => {
+            assert_eq!(g.valid_up_to(), e.valid_up_to(), "single-pass valid_up_to");
+            assert_eq!(g.error_len(), e.error_len(), "single-pass error_len");
+        }
+        (g, e) => panic!("single-pass/std outcome mismatch: got={g:?} std={e:?}"),
     }
 });
