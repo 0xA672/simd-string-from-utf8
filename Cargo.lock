@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "simd-string-from-utf8"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "rand",

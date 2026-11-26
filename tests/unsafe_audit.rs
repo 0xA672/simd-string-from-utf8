@@ -7,9 +7,25 @@
 //! The alternative (a second workspace crate that exists only to host two
 //! calls) is disproportionate for this crate.
 //!
-//! So the invariant is enforced here instead, and this test runs on every
-//! `cargo test` — including under Miri, MSRV, and `--release`. Adding a third
-//! `unsafe` site, or dropping a SAFETY comment, fails CI loudly.
+//! So the invariant is enforced in three layers, and this test is the backup:
+//!
+//! 1. `#![deny(unsafe_code)]` — a new `unsafe` needs a targeted `allow`.
+//! 2. `[lints.clippy] undocumented_unsafe_blocks = "deny"` and
+//!    `multiple_unsafe_ops_per_block = "deny"` — *compile-time* enforcement
+//!    that every block carries a `// SAFETY:` argument and holds exactly one
+//!    operation.
+//! 3. This test — pins the count, so a third site is a visible review event
+//!    instead of a silent widening of the audit scope.
+//!
+//! Scope is `src/` only, deliberately: benches, examples and the fuzz target
+//! are not part of the published library's safety surface (the fuzz crate is a
+//! separate manifest and never ships).
+//!
+//! Both tests are `#[cfg_attr(miri, ignore)]` because they read the source
+//! tree with `std::fs`, which Miri forbids under its default isolation. That
+//! is intentional: skipping them is what lets `cargo +nightly miri test` run
+//! *without* `force-std`, so the crate's two `unsafe` conversions are actually
+//! executed under the UB checker instead of being routed around.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,6 +50,45 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The line with any `//`-comment (including `///` docs) removed.
+///
+/// Without this, a doc comment or prose that quotes `unsafe {` inflates the
+/// count — and the crate-level SAFETY comment does exactly that.
+fn strip_line_comment(line: &str) -> &str {
+    match line.find("//") {
+        Some(at) => &line[..at],
+        None => line,
+    }
+}
+
+/// True if `code` contains an `unsafe` construct in any of its forms:
+/// `unsafe {`, `unsafe{`, `unsafe fn`, `unsafe impl`, `unsafe trait`.
+///
+/// A plain `contains("unsafe {")` would miss `unsafe{` (legal syntax) and all
+/// three item forms — i.e. every way of adding unsafe surface that is not the
+/// one shape the two existing sites happen to use.
+fn mentions_unsafe_construct(code: &str) -> bool {
+    let mut rest = code;
+    while let Some(at) = rest.find("unsafe") {
+        let after = &rest[at + "unsafe".len()..];
+        let trimmed = after.trim_start();
+        // `unsafe_code` and friends start with `_`, so they never match.
+        if trimmed.starts_with('{')
+            || trimmed.starts_with("fn")
+            || trimmed.starts_with("impl")
+            || trimmed.starts_with("trait")
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "reads the source tree; Miri forbids fs access by default"
+)]
 #[test]
 fn unsafe_scope_is_exactly_the_documented_sites() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -49,14 +104,15 @@ fn unsafe_scope_is_exactly_the_documented_sites() {
         let text = fs::read_to_string(file).expect("read source file");
         let lines: Vec<&str> = text.lines().collect();
 
-        for (idx, line) in lines.iter().enumerate() {
-            // Count real attributes, not prose that mentions them (the
-            // crate-level safety comment quotes the attribute twice).
-            if line.trim() == "#[allow(unsafe_code)]" {
+        for (idx, raw) in lines.iter().enumerate() {
+            let code = strip_line_comment(raw);
+
+            // Count real attributes, not prose that mentions them.
+            if code.trim() == "#[allow(unsafe_code)]" {
                 allow_attrs += 1;
             }
 
-            if !line.contains("unsafe {") {
+            if !mentions_unsafe_construct(code) {
                 continue;
             }
             unsafe_sites += 1;
@@ -65,16 +121,18 @@ fn unsafe_scope_is_exactly_the_documented_sites() {
             let window = &lines[start..idx];
             assert!(
                 window.iter().any(|l| l.contains("// SAFETY:")),
-                "{}:{}: `unsafe` block has no `// SAFETY:` comment within \
+                "{}:{}: `unsafe` construct has no `// SAFETY:` comment within \
                  {SAFETY_LOOKBACK} lines — every unsafe site must carry its \
                  soundness argument\n{}",
                 file.display(),
                 idx + 1,
-                line
+                raw
             );
             assert!(
-                window.iter().any(|l| l.trim() == "#[allow(unsafe_code)]"),
-                "{}:{}: `unsafe` block is not gated by a targeted \
+                window
+                    .iter()
+                    .any(|l| strip_line_comment(l).trim() == "#[allow(unsafe_code)]"),
+                "{}:{}: `unsafe` construct is not gated by a targeted \
                  `#[allow(unsafe_code)]` (the crate denies `unsafe_code`)",
                 file.display(),
                 idx + 1
@@ -100,6 +158,10 @@ fn unsafe_scope_is_exactly_the_documented_sites() {
 /// is "the identical byte range was just validated". This pins the *shape* of
 /// the invariant, not just the count: a move of either call into a helper
 /// without that precondition should be a review event.
+#[cfg_attr(
+    miri,
+    ignore = "reads the source tree; Miri forbids fs access by default"
+)]
 #[test]
 fn unsafe_sites_are_in_the_two_conversion_paths() {
     let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))

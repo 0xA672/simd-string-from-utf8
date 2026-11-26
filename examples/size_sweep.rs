@@ -36,8 +36,19 @@ fn gen_ascii(n: usize, seed0: u64) -> Vec<u8> {
     v
 }
 
-fn gen_cjk(n: usize) -> Vec<u8> {
-    "你好世界".as_bytes().repeat(n / 12)
+/// Multi-byte units with **identical 12-byte lengths** but different
+/// lead-byte distributions, so rotating them per slot varies the content
+/// (and therefore cache/page state) without changing the measured size.
+const MULTIBYTE_UNITS: &[&str] = &[
+    "你好世界", // CJK, three-byte leads
+    "願い事叶", // CJK (Japanese), three-byte leads
+    "αβγδεζ",   // Greek, two-byte leads
+    "😀🚀💯",   // emoji, four-byte leads
+];
+
+fn gen_cjk(n: usize, slot: u64) -> Vec<u8> {
+    let unit = MULTIBYTE_UNITS[(slot as usize) % MULTIBYTE_UNITS.len()].as_bytes();
+    unit.repeat(n / unit.len())
 }
 
 /// Four buffers per size so the measured call is not loop-invariant (a
@@ -47,7 +58,7 @@ fn buffers(content: &str, n: usize) -> Vec<Vec<u8>> {
     (0..4u64)
         .map(|i| match content {
             "ascii" => gen_ascii(n, 0x1234_5678_9ABC_DEF0 ^ (i.wrapping_mul(0x9E37_79B9))),
-            _ => gen_cjk(n),
+            _ => gen_cjk(n, i),
         })
         .collect()
 }

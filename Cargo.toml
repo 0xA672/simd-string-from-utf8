@@ -1,6 +1,6 @@
 [package]
 name = "simd-string-from-utf8"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.81"
 description = "SIMD-accelerated drop-in replacement for String::from_utf8, built on simdutf8 with a std fallback"
@@ -56,6 +56,16 @@ harness = false
 [profile.bench]
 lto = true
 codegen-units = 1
+
+[lints.clippy]
+# Enforcement for the crate's audit scope, checked by the compiler rather than
+# by a source-scanning test:
+#  * every `unsafe` block must carry a `// SAFETY:` argument, and
+#  * each block must contain exactly one unsafe operation (the crate's model is
+#    "one validated conversion per block"), so a block cannot quietly grow a
+#    second, unrelated operation.
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
 
 [package.metadata.docs.rs]
 all-features = true

@@ -105,36 +105,50 @@ depend on the host CPU. **The threshold is therefore a constant.**
 
 ### Why there is no SWAR tier for the 16–64 B band
 
-The obvious next idea is a third tier: below `MIN_SIMD_LEN`, validate with a
-hand-rolled SWAR kernel on packed `u64` words, since SIMD's prologue is pure
-overhead at that size. That was measured, not assumed
-(`examples/swar_probe.rs`, min-of-N with 64 calls per timing bracket because
-clock resolution exceeds the work in this band):
+Two SWAR candidates were built and measured — both are in the repo, both are
+correct against std, and neither earns a place in the dispatcher.
 
-| size | content | std | SWAR candidate | SWAR speedup |
+**Attempt 1 — ASCII-skip SWAR** (`examples/swar_probe.rs`): classify 8 bytes
+at a time with a word-wide ASCII test, step byte-by-byte where a word is not
+pure ASCII. On 16–64 B this lands at parity with std (0.89–2.72×, run-to-run
+noise wider than the effect) and **loses 20–40% on multi-byte content**. The
+reason is structural: std's `run_utf8_validation` already *is* this strategy,
+inlined into `from_utf8` with no call boundary.
+
+**Attempt 2 — classification SWAR** (`examples/swar_classify.rs`), the
+simdjson-style version: classify every byte (ASCII / continuation / 2-, 3-,
+4-byte lead) with word-wide masks, derive the required continuation mask by
+shifting the lead masks 1/2/3 byte positions, and enforce the four special
+second-byte constraints (E0 ≥ A0, ED ≤ 9F, F0 ≥ 90, F4 ≤ 8F — which inside
+the legal 0x80..=0xBF range reduce to bit tests). It is exhaustively verified
+against std: all 1-, 2- and 3-byte sequences, every `(b0, b1)` pair crossed
+with 12×12 interesting `(b2, b3)` values, and 200k random buffers.
+
+It is also decisively slower where it matters:
+
+| size | content | std | SWAR | SWAR speedup |
 |---|---|---|---|---|
-| 16 B | ASCII | 7.4 ns | 6.4 ns | 1.16× |
-| 24 B | ASCII | 8.3 ns | 3.1 ns | 2.72× |
-| 32 B | ASCII | 5.7 ns | 3.5 ns | 1.63× |
-| 64 B | ASCII | 7.3 ns | 7.1 ns | 1.02× |
-| 12 B | CJK | 12.2 ns | 14.8 ns | 0.83× |
-| 24 B | CJK | 25.4 ns | 29.8 ns | 0.85× |
-| 48 B | CJK | 43.4 ns | 67.1 ns | 0.65× |
-| 60 B | CJK | 49.0 ns | 81.0 ns | 0.60× |
+| 16 B | ASCII | 3.3 ns | 4.2 ns | 0.78× |
+| 32 B | ASCII | 4.0 ns | 4.6 ns | 0.85× |
+| 64 B | ASCII | 5.5 ns | 5.8 ns | 0.96× |
+| 12 B | multi-byte | 6.5 ns | 28.0 ns | 0.23× |
+| 48 B | multi-byte | 24.0 ns | 58.9 ns | 0.41× |
+| 60 B | multi-byte | 28.8 ns | 84.6 ns | 0.34× |
 
-Two things kill the idea:
+With an ASCII fast path bolted on, pure-ASCII words reach parity (0.78–1.30×)
+— but multi-byte content stays **2.4–4.3× slower**, because classification
+costs ~8 word-operations per 8 bytes (five `haszero` classifications, the
+C0/C1/F5–F7 rejections, three shifted masks, five carry masks) while std only
+pays per *non-ASCII* byte. Multi-byte text is precisely the case this crate
+exists for, so a tier that loses there is not a candidate.
 
-1. **The premise is wrong.** std's `run_utf8_validation` already *is* the SWAR
-   path in this band — it has a word-wide ASCII fast path, inlined into
-   `from_utf8` with no call boundary. A third tier can only add a call.
-2. **It loses where this crate earns its keep.** Multi-byte content is 20–40%
-   *slower* with the candidate, and the ASCII "wins" are within run-to-run
-   noise on this host (16 B measured 1.78× on one run and 1.16× on the next).
+Conclusion: the 16–64 B band stays routed to std. What would change it: AVX-512
+VBMI-style table lookup (that is what simdjson actually uses — a nibble lookup
+needs a shuffling instruction, not 64-bit arithmetic), which is the AVX-512
+track below, not SWAR.
 
-So the 16–64 B band stays routed to std. What would change this: a
-classification-based (simdjson-style) SWAR validator rather than an ASCII-skip
-one, which is a large kernel needing the same differential treatment as the
-SIMD path — out of scope for 0.x.
+Reproduce both: `cargo run --release --example swar_probe` and
+`cargo run --release --example swar_classify`.
 
 ### Invalid input: two passes, and where they cost
 

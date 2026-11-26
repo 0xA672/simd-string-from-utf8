@@ -5,14 +5,15 @@
 //! threshold dispatcher must agree with std across a sweep of thresholds, and
 //! both the owned and borrowed paths must be zero-copy.
 //!
-//! (`#![no_main]` must precede any outer doc comment: an inner attribute may
-//! not follow one, which is why the module docs are `//!` lines placed after
-//! the attributes.)
+//! (`#![no_main]` is an inner attribute, and inner attributes must precede
+//! the module's items and outer attributes — which is why it sits first and
+//! the module docs are `//!` lines, themselves inner attributes, after it.)
 
 use libfuzzer_sys::fuzz_target;
 use simd_string_from_utf8::{
     from_utf8, from_utf8_simd, from_utf8_slice, from_utf8_slice_simd,
-    from_utf8_slice_simd_single_pass, from_utf8_slice_with_threshold, from_utf8_with_threshold,
+    from_utf8_slice_simd_single_pass, from_utf8_slice_with_threshold, from_utf8_std,
+    from_utf8_with_threshold,
 };
 
 /// Check a borrowed-path result against std, including field parity and the
@@ -119,5 +120,59 @@ fuzz_target!(|bytes: &[u8]| {
             assert_eq!(g.error_len(), e.error_len(), "single-pass error_len");
         }
         (g, e) => panic!("single-pass/std outcome mismatch: got={g:?} std={e:?}"),
+    }
+
+    // (f) the explicit std entry point must be byte-identical to std itself.
+    // It is a one-line wrapper, but "one-line wrapper" is exactly the kind of
+    // claim that rots silently.
+    match (
+        from_utf8_std(bytes.to_vec()),
+        String::from_utf8(bytes.to_vec()),
+    ) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "from_utf8_std content mismatch"),
+        (Err(a), Err(b)) => assert_eq!(
+            a.into_bytes(),
+            b.into_bytes(),
+            "from_utf8_std Err bytes mismatch"
+        ),
+        (a, b) => panic!("from_utf8_std/std outcome mismatch: got={a:?} std={b:?}"),
+    }
+
+    // (g) the public `From<FromUtf8Error>` bridge is how callers funnel both
+    // APIs into one error type; it must preserve the bytes and both fields.
+    if let Err(e) = String::from_utf8(bytes.to_vec()) {
+        let converted: simd_string_from_utf8::InvalidUtf8 = e.into();
+        assert_eq!(converted.as_bytes(), bytes, "converted error lost the bytes");
+        let ue = std::str::from_utf8(bytes).unwrap_err();
+        assert_eq!(
+            converted.valid_up_to(),
+            ue.valid_up_to(),
+            "converted valid_up_to"
+        );
+        assert_eq!(converted.error_len(), ue.error_len(), "converted error_len");
+    }
+
+    // (h) input-derived thresholds. The fixed sweep in (c) only lands on the
+    // dispatcher's `len >= min_simd_len` seam by luck; these hit it exactly
+    // (len-1, len, len+1) and otherwise vary with the corpus, so the routing
+    // decision is exercised as a function of input length rather than at six
+    // canonical values.
+    let len = bytes.len();
+    for t in [
+        len.saturating_sub(1),
+        len,
+        len.saturating_add(1),
+        usize::from(bytes.first().copied().unwrap_or(0)) * 64,
+    ] {
+        check_slice(
+            from_utf8_slice_with_threshold(bytes, t),
+            bytes,
+            "derived threshold",
+        );
+        let outcome: Vec<u8> = match from_utf8_with_threshold(bytes.to_vec(), t) {
+            Ok(s) => s.into_bytes(),
+            Err(e) => e.into_bytes(),
+        };
+        assert_eq!(outcome, std_bytes, "derived threshold {t} disagreement");
     }
 });

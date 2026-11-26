@@ -20,9 +20,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-fn gen_ascii(n: usize) -> Vec<u8> {
+fn gen_ascii(n: usize, seed0: u64) -> Vec<u8> {
     let mut v = Vec::with_capacity(n);
-    let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut seed = seed0;
     while v.len() < n {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -33,8 +33,13 @@ fn gen_ascii(n: usize) -> Vec<u8> {
     v
 }
 
-fn gen_cjk(n: usize) -> Vec<u8> {
-    "你好世界".as_bytes().repeat(n / 12)
+/// 12-byte multi-byte units with different lead-byte distributions; rotating
+/// them per slot varies content without changing the measured size.
+const MULTIBYTE_UNITS: &[&str] = &["你好世界", "願い事叶", "αβγδεζ", "😀🚀💯"];
+
+fn gen_cjk(n: usize, slot: u64) -> Vec<u8> {
+    let unit = MULTIBYTE_UNITS[(slot as usize) % MULTIBYTE_UNITS.len()].as_bytes();
+    unit.repeat(n / unit.len())
 }
 
 fn gen_emoji(n: usize) -> Vec<u8> {
@@ -47,7 +52,7 @@ fn gen_mixed(n: usize) -> Vec<u8> {
 }
 
 fn gen_invalid_at(n: usize, ratio: f64) -> Vec<u8> {
-    let mut v = gen_cjk(n.max(1));
+    let mut v = gen_cjk(n.max(1), 0);
     if !v.is_empty() {
         let pos = ((v.len() as f64 * ratio) as usize).min(v.len() - 1);
         v[pos] = 0xFF;
@@ -96,16 +101,99 @@ fn report(label: &str, buf: &[u8], iters: u32) {
     );
 }
 
+/// Sweep `basic` vs `compat` across input sizes.
+///
+/// The hypothesis under test: `basic` is 0-5% faster on valid input, and its
+/// "no fail-early" penalty is bounded by the buffer size — so below some
+/// threshold `T` a `basic`-first accept path for the position-discarding APIs
+/// might be a net win. Adoption criterion (set before measuring): a stable
+/// >= 2% `compat/basic` ratio across at least three consecutive size bands.
+fn size_sweep() {
+    println!("\n=== tier x size sweep (valid input) ===");
+    println!(
+        "{:>9} {:>6} {:>11} {:>11} {:>8}",
+        "size", "kind", "basic", "compat", "c/b"
+    );
+    const SIZES: &[usize] = &[
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        8192,
+        16 * 1024,
+        64 * 1024,
+        256 * 1024,
+        1024 * 1024,
+    ];
+    for &n in SIZES {
+        // Four buffers per size so the measured call is not loop-invariant.
+        for kind in ["ascii", "cjk"] {
+            let bufs: Vec<Vec<u8>> = (0..4u64)
+                .map(|slot| match kind {
+                    "ascii" => gen_ascii(n, 0x1234_5678_9ABC_DEF0 ^ slot.wrapping_mul(0x9E37_79B9)),
+                    _ => gen_cjk(n, slot),
+                })
+                .collect();
+            let actual = bufs[0].len();
+            let iters: u32 = if actual >= 256 * 1024 {
+                30
+            } else if actual >= 8192 {
+                400
+            } else {
+                5000
+            };
+
+            let basic = min_over(&bufs, iters, |b| {
+                black_box(simdutf8::basic::from_utf8(black_box(b)).is_ok());
+            });
+            let compat = min_over(&bufs, iters, |b| {
+                black_box(simdutf8::compat::from_utf8(black_box(b)).is_ok());
+            });
+            println!(
+                "{actual:>9} {kind:>6} {basic:>11.1} {compat:>11.1} {:>8.3}",
+                compat / basic
+            );
+        }
+    }
+}
+
+/// Min-of-N over a rotating buffer set, batching small inputs so timer
+/// resolution (~20-50 ns) does not dominate.
+fn min_over<F: FnMut(&[u8])>(bufs: &[Vec<u8>], iters: u32, mut f: F) -> f64 {
+    let k: u32 = if bufs[0].len() < 256 { 32 } else { 1 };
+    for _ in 0..(iters / 4).max(2) {
+        for b in bufs {
+            f(b);
+        }
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..iters {
+        let b = &bufs[(i as usize) % bufs.len()];
+        let t = Instant::now();
+        for _ in 0..k {
+            f(b);
+        }
+        let ns = t.elapsed().as_nanos() as f64 / f64::from(k);
+        if ns < best {
+            best = ns;
+        }
+    }
+    best
+}
+
 fn main() {
     const MB: usize = 1024 * 1024;
     let cases: Vec<(&str, Vec<u8>, u32)> = vec![
-        ("ascii 256B", gen_ascii(256), 20_000),
-        ("cjk 256B", gen_cjk(256), 20_000),
-        ("ascii 4KB", gen_ascii(4096), 20_000),
-        ("cjk 4KB", gen_cjk(4096), 20_000),
+        ("ascii 256B", gen_ascii(256, 1), 20_000),
+        ("cjk 256B", gen_cjk(256, 0), 20_000),
+        ("ascii 4KB", gen_ascii(4096, 2), 20_000),
+        ("cjk 4KB", gen_cjk(4096, 1), 20_000),
         ("emoji 4KB", gen_emoji(4096), 20_000),
-        ("ascii 1MB", gen_ascii(MB), 60),
-        ("cjk 1MB", gen_cjk(MB), 60),
+        ("ascii 1MB", gen_ascii(MB, 3), 60),
+        ("cjk 1MB", gen_cjk(MB, 2), 60),
         ("emoji 1MB", gen_emoji(MB), 60),
         ("mixed 1MB", gen_mixed(MB), 60),
         ("invalid@1% 1MB", gen_invalid_at(MB, 0.01), 60),
@@ -116,4 +204,5 @@ fn main() {
     for (label, buf, iters) in &cases {
         report(label, buf, *iters);
     }
+    size_sweep();
 }

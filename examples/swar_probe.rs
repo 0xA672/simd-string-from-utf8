@@ -33,8 +33,14 @@ fn gen_ascii(n: usize, seed0: u64) -> Vec<u8> {
     v
 }
 
-fn gen_cjk(n: usize) -> Vec<u8> {
-    "你好世界".as_bytes().repeat(n / 12)
+/// 12-byte multi-byte units with different lead-byte distributions, rotated per
+/// slot so the four probe buffers differ in content (and cache/page state) while
+/// keeping the measured size identical.
+const MULTIBYTE_UNITS: &[&str] = &["你好世界", "願い事叶", "αβγδεζ", "😀🚀💯"];
+
+fn gen_cjk(n: usize, slot: u64) -> Vec<u8> {
+    let unit = MULTIBYTE_UNITS[(slot as usize) % MULTIBYTE_UNITS.len()].as_bytes();
+    unit.repeat(n / unit.len())
 }
 
 /// Validate one multi-byte sequence starting at `i`; return the index of the
@@ -143,7 +149,7 @@ fn main() {
             let bufs: Vec<Vec<u8>> = (0..4u64)
                 .map(|i| match content {
                     "ascii" => gen_ascii(n, 0x1234_5678_9ABC_DEF0 ^ i.wrapping_mul(0x9E37_79B9)),
-                    _ => gen_cjk(n),
+                    _ => gen_cjk(n, i),
                 })
                 .collect();
             let actual = bufs[0].len();

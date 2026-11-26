@@ -234,6 +234,14 @@ pub fn from_utf8_with_threshold(
 /// benchmark rows exist precisely because that mix is real. Branch
 /// predictability here is workload-dependent, so no hint is better than a
 /// misleading one.
+///
+/// The two-pass cost is a **lower bound**, not a missed optimisation: both
+/// `core::str::Utf8Error` and `FromUtf8Error` keep their fields private and
+/// expose no constructor, so the only way to obtain one is to let std build it
+/// from the offending bytes. There is no public way to fill one in from the
+/// SIMD-reported position, and transmuting the layout is UB (the layout is not
+/// a stability contract). Both passes fail early, so the bound is 2 · O(p)
+/// where `p` is the position of the first bad byte.
 #[inline(never)]
 fn from_utf8_rejected(
     bytes: Vec<u8>,
@@ -415,6 +423,12 @@ pub fn from_utf8_slice_simd(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> 
 /// [`from_utf8_slice_simd`] (std's error type composes with existing code);
 /// invalid-heavy callers want this one.
 ///
+/// There is deliberately no `..._with_threshold` variant: this function is
+/// already the "I measured my workload and chose the specialised trade" entry
+/// point, and a threshold would only re-introduce the dispatcher decision it
+/// exists to bypass. Callers who want threshold control want
+/// [`from_utf8_slice_with_threshold`] instead.
+///
 /// # Examples
 ///
 /// ```
@@ -432,8 +446,7 @@ pub fn from_utf8_slice_simd(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> 
 pub fn from_utf8_slice_simd_single_pass(bytes: &[u8]) -> Result<&str, SliceInvalidUtf8> {
     if crate::force_std_enabled() {
         // No SIMD path compiled in; std is still exactly one pass.
-        return core::str::from_utf8(bytes)
-            .map_err(|e| SliceInvalidUtf8::new(e.valid_up_to(), e.error_len()));
+        return core::str::from_utf8(bytes).map_err(SliceInvalidUtf8::from);
     }
 
     match crate::simd_validate_compat(bytes) {
@@ -466,8 +479,8 @@ pub fn from_utf8_slice_simd_single_pass(bytes: &[u8]) -> Result<&str, SliceInval
 /// The borrowed counterpart of [`InvalidUtf8`]: identical position
 /// information, but the bytes are not owned (the caller still has the slice).
 ///
-/// Deliberately not `#[non_exhaustive]`-free: it is, so more position detail
-/// can be added later without a breaking change.
+/// Deliberately `#[non_exhaustive]`: more position detail can be added later
+/// without a breaking change.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SliceInvalidUtf8 {
@@ -518,6 +531,17 @@ impl core::fmt::Display for SliceInvalidUtf8 {
 }
 
 impl core::error::Error for SliceInvalidUtf8 {}
+
+impl From<core::str::Utf8Error> for SliceInvalidUtf8 {
+    /// Symmetric with [`InvalidUtf8: From<FromUtf8Error>`], so a caller can
+    /// funnel both `str::from_utf8` and this crate's borrowed APIs into one
+    /// error type behind a single `?`.
+    ///
+    /// [`InvalidUtf8: From<FromUtf8Error>`]: InvalidUtf8#impl-From<FromUtf8Error>-for-InvalidUtf8
+    fn from(e: core::str::Utf8Error) -> Self {
+        Self::new(e.valid_up_to(), e.error_len())
+    }
+}
 
 /// Convert `bytes` to a [`String`] using only the SIMD validator.
 ///

@@ -541,11 +541,14 @@ fn error_fields_surrogate_in_buffer() {
 
 #[test]
 fn property_spliced_utf8() {
-    // Seeded, not `thread_rng()`: a failure prints the seed, and
-    // `StdRng::seed_from_u64(<printed>)` replays the exact same sequence.
-    // A non-reproducible property failure is nearly useless in a bug report.
-    let seed: u64 = rand::random();
-    println!("property_spliced_utf8: seed = {seed}");
+    // Seeded, and the seed is *injectable*: a failure prints the command to
+    // replay it (`SIMD_UTF8_SEED=<n> cargo test ...`), so CI repros do not
+    // require editing the test source.
+    let seed: u64 = std::env::var("SIMD_UTF8_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(rand::random);
+    println!("property_spliced_utf8: seed = {seed} (replay with SIMD_UTF8_SEED={seed})");
     let mut rng = StdRng::seed_from_u64(seed);
     // A pool of valid multi-byte units to splice.
     let units: &[&[u8]] = &[
@@ -816,9 +819,8 @@ fn from_utf8_error_converts_into_invalid_utf8() {
     // The `From<FromUtf8Error>` bridge: same buffer, same position fields,
     // reachable from the owned std API without going through SIMD.
     let bad: Vec<u8> = vec![0x41, 0xED, 0xA0, 0x80];
-    let std_err = <String as TryFrom<Vec<u8>>>::try_from(bad.clone())
-        .err()
-        .expect("surrogate bytes must fail");
+    let std_err =
+        <String as TryFrom<Vec<u8>>>::try_from(bad.clone()).expect_err("surrogate bytes must fail");
     let expected = (0usize, None::<usize>);
     let std_fields = (
         std_err.utf8_error().valid_up_to(),
@@ -897,8 +899,11 @@ fn slice_threshold_usize_max_forces_std() {
 fn slice_property_spliced_utf8() {
     // Borrowed-path counterpart of `property_spliced_utf8`: same generator,
     // fewer iterations (the owned property test already covers the density).
-    let seed: u64 = rand::random();
-    println!("slice_property_spliced_utf8: seed = {seed}");
+    let seed: u64 = std::env::var("SIMD_UTF8_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(rand::random);
+    println!("slice_property_spliced_utf8: seed = {seed} (replay with SIMD_UTF8_SEED={seed})");
     let mut rng = StdRng::seed_from_u64(seed);
     let units: &[&[u8]] = &[
         b"hello",

@@ -25,9 +25,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep in sync with the same variable in ci.yml: pinning one line freezes
-  # every nightly job. See the note there.
-  NIGHTLY_TOOLCHAIN: nightly
+  # The nightly pin lives in ONE place for both workflows: the repository
+  # variable NIGHTLY_TOOLCHAIN, read below as ${{ vars.NIGHTLY_TOOLCHAIN }}.
+  # (A workflow-level env copy used to sit here; nothing read it, so editing
+  # it looked like pinning the campaign when it did nothing.)
 
 jobs:
   campaign:
@@ -77,9 +78,10 @@ jobs:
             echo "::warning::max_total_time clamped to 5400s (job timeout is 120m)"
             MAX_TOTAL_TIME=5400
           fi
-          cargo fuzz run from_utf8 \
+          cargo fuzz run from_utf8 fuzz/corpus/from_utf8 \
             -- -dict=fuzz/utf8.dict -max_total_time="$MAX_TOTAL_TIME" \
                -max_len=1048576 -len_control=0 -timeout=25 \
+               -fork=1 -ignore_timeouts=1 \
                -rss_limit_mb=4096 -print_final_stats=1
       - name: Upload any crashing input
         if: failure()

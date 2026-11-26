@@ -23,14 +23,24 @@ env:
   # reason a mid-week nightly can break `miri`/fuzz without any code change).
   # Set it once Miri and cargo-fuzz are confirmed working on that date.
 
-# Shared steps for jobs that need a Rust toolchain.
-# Kept inline (no reusable workflow) to stay simple at this stage.
+# Every `cargo` invocation below passes `--locked`: this repository commits
+# Cargo.lock (benchmarks, examples and the fuzz target all pin versions), and
+# the `audit` job assumes the lockfile still matches Cargo.toml. Without
+# `--locked`, any job could silently re-resolve and update the lock as a
+# side effect, quietly invalidating that assumption.
+#
+# Note on action pinning: actions are referenced by tag (`@v4`, `@stable`),
+# not by commit SHA. SHA pinning is the stronger posture, but a wrong SHA
+# breaks the whole workflow, so it has to be done where the SHAs can actually
+# be resolved (`gh api`/`git ls-remote`) and reviewed once — not guessed here.
 jobs:
   fmt:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --all -- --check
 
@@ -39,19 +49,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   doc:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 
   test:
     timeout-minutes: 30
@@ -61,92 +75,135 @@ jobs:
       # `macos-latest` is Apple Silicon, so the aarch64/NEON backend is
       # actually *executed* here, not merely compiled. The x86 runners are
       # AVX2-capable, so the AVX2 kernel is executed too — but no runner in
-      # this matrix exercises an SSE2-only (non-SSE4.2) CPU.
+      # this matrix exercises an SSE2-only (non-SSE4.2) CPU; that gap is what
+      # `test-kernels` closes.
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test
-      - run: cargo test --all-features
+      - run: cargo test --locked
+      - run: cargo test --locked --all-features
       # SIMD codegen, inlining and the dispatcher can differ between debug
       # and release, so the suite must also run optimized.
-      - run: cargo test --release
-      - run: cargo test --release --all-features
+      - run: cargo test --locked --release
+      - run: cargo test --locked --release --all-features
 
   test-force-std:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --features force-std
-      - run: cargo test --features force-std --release
+      - run: cargo test --locked --features force-std
+      - run: cargo test --locked --features force-std --release
 
   test-verify-simd:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --features verify-simd
+      - run: cargo test --locked --features verify-simd
 
-  msrv:
-    timeout-minutes: 10
+  # The dispatch story has three kernels, but CI otherwise only *executes*
+  # AVX2 (x86 runners) and NEON (Apple Silicon). With `--no-default-features`
+  # simdutf8 selects the kernel at compile time instead of at runtime, so the
+  # target features decide which kernel runs: a plain x86-64 baseline gives
+  # the scalar fallback, `+sse4.2` gives that kernel, `+avx2` gives AVX2.
+  # These configurations were previously compile-checked at best — never run.
+  test-kernels:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Scalar fallback kernel (baseline x86-64, no runtime detection)
+        run: cargo test --locked --no-default-features
+      - name: SSE4.2 kernel (compile-time selected)
+        run: RUSTFLAGS="-C target-feature=+sse4.2" cargo test --locked --no-default-features
+      - name: AVX2 kernel (compile-time selected)
+        run: RUSTFLAGS="-C target-feature=+avx2" cargo test --locked --no-default-features
+
+  msrv:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.81
-      - run: cargo check
-      - run: cargo check --features force-std
-      - run: cargo check --features verify-simd
-      - run: cargo check --all-features
-      - run: cargo check --no-default-features
-      - run: cargo check --no-default-features --features force-std
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Key the cache by toolchain so 1.81 artifacts never mix with stable.
+          shared-key: msrv-1.81
+      - run: cargo check --locked
+      - run: cargo check --locked --features force-std
+      - run: cargo check --locked --features verify-simd
+      - run: cargo check --locked --all-features
+      - run: cargo check --locked --no-default-features
+      - run: cargo check --locked --no-default-features --features force-std
       # Type-checking the library is not enough: test code and dev-deps can
       # raise MSRV on their own, and only running them proves 1.81 works.
-      - run: cargo test
-      - run: cargo test --features verify-simd
+      - run: cargo test --locked
+      - run: cargo test --locked --features verify-simd
 
   no-std:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: no-std
       - run: rustup target add wasm32-unknown-unknown
       # wasm32-unknown-unknown has no std crate, so simdutf8's `std`
       # feature (runtime CPU detection) cannot be enabled. force-std
       # here must be combined with --no-default-features.
-      - run: cargo check --target wasm32-unknown-unknown --no-default-features --features force-std
+      - run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features force-std
       # --no-default-features selects compile-time-only kernel selection
       # (no runtime CPU detection), which is the correct no_std mode.
-      - run: cargo check --target wasm32-unknown-unknown --no-default-features
+      - run: cargo check --locked --target wasm32-unknown-unknown --no-default-features
       # verify-simd must stay core-only, and that combination is easiest to
       # break silently, so pin it on a target with no std at all.
-      - run: cargo check --target wasm32-unknown-unknown --no-default-features --features force-std,verify-simd
+      - run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features force-std,verify-simd
 
-  # Compile-time kernel selection is a different codegen path from the
-  # default runtime dispatch, and it otherwise has no *runtime* coverage on
-  # any host (the job above only type-checks).
+  # Compile-time kernel selection on the host, with SIMD disabled: the codegen
+  # path differs from the default runtime dispatch, so run it, don't just check.
   test-no-default-features:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --no-default-features --features force-std
-      - run: cargo test --no-default-features --features force-std --release
+      - run: cargo test --locked --no-default-features --features force-std
+      - run: cargo test --locked --no-default-features --features force-std --release
 
   miri:
-    timeout-minutes: 20
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }}
@@ -162,8 +219,24 @@ jobs:
             *) echo "::error::NIGHTLY_TOOLCHAIN must be 'nightly' or a dated nightly (e.g. nightly-2026-11-01), got '$TC'"; exit 1 ;;
           esac
       - uses: Swatinem/rust-cache@v2
-      # Miri cannot execute SIMD intrinsics; force-std is required.
-      - run: cargo +${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }} miri test --features force-std
+        with:
+          shared-key: miri
+      # PRIMARY RUN — no `force-std`. The crate's entire safety surface is the
+      # two `String::from_utf8_unchecked` conversions, and `force-std` routes
+      # around both of them, so a Miri job that only ran with it would never
+      # execute the `unsafe` code it exists to check.
+      #
+      # Under Miri, simdutf8's runtime CPU detection resolves to its scalar
+      # fallback (Miri cannot model the SIMD intrinsics), so no intrinsics run
+      # — but the conversions do. Do NOT add `-C target-cpu=native` here: that
+      # would make detection report AVX2 and pull in intrinsics Miri cannot
+      # execute. The source-scanning audit tests are skipped under Miri (they
+      # read the tree, which Miri forbids by default).
+      - name: Miri (real unsafe paths)
+        run: cargo +${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }} miri test
+      # Deterministic floor: all-SIMD-off, so this also pins the std-only path.
+      - name: Miri (force-std floor)
+        run: cargo +${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }} miri test --features force-std
 
   fuzz-smoke:
     # Quick fuzz smoke test to catch obvious crashes without waiting for
@@ -171,11 +244,21 @@ jobs:
     # fuzz-campaign.yml); this job verifies the target actually builds and
     # survives a short window.
     #
+    # Runs on both x86 and Apple Silicon: the differential guarantee is
+    # backend-independent, and the NEON kernel's per-chunk error reporting
+    # differs from AVX2's — exactly the code the fuzzer is meant to stress.
+    #
     # cargo-fuzz builds with -Zsanitizer=address, which is nightly-only.
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ vars.NIGHTLY_TOOLCHAIN || 'nightly' }}
@@ -190,8 +273,8 @@ jobs:
           esac
       - uses: Swatinem/rust-cache@v2
         with:
-          # Separate cache so the frequent 30-second smoke run cannot evict
-          # the campaign's build artifacts.
+          # Separate cache per OS so the frequent 30-second smoke run cannot
+          # evict the campaign's build artifacts.
           shared-key: fuzz-smoke
       # `cargo-fuzz` is a cargo subcommand from crates.io, NOT a rustup
       # component: `components: cargo-fuzz` makes rustup fail the step.
@@ -220,7 +303,7 @@ jobs:
       # without this the smoke test would fuzz far smaller inputs than it
       # claims — and multi-chunk kernels are where per-chunk bugs live.
       - run: >-
-          cargo fuzz run from_utf8
+          cargo fuzz run from_utf8 fuzz/corpus/from_utf8
           -- -dict=fuzz/utf8.dict -max_total_time=30 -max_len=4096
           -len_control=0 -rss_limit_mb=4096
       - name: Upload the crashing input
@@ -229,7 +312,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-smoke-artifacts
+          name: fuzz-smoke-artifacts-${{ matrix.os }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
 
@@ -241,21 +324,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # `audit-check` audits the *resolved* graph in Cargo.lock. This crate
-      # commits its lockfile (benchmarks, fuzz targets and examples all pin
-      # versions), so the audit is meaningful — but only while the lockfile
-      # still matches Cargo.toml. `--locked` makes that a hard failure instead
-      # of a silently stale advisory scan.
+      # commits its lockfile, so the audit is meaningful — but only while the
+      # lockfile still matches Cargo.toml. `--locked` makes that a hard failure
+      # instead of a silently stale advisory scan.
       - run: cargo metadata --locked --format-version 1 > /dev/null
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-  # NOTE: `cargo semver-checks` is deliberately not wired up yet — it needs
-  # a published baseline to diff against, and 0.1.0 has never been
-  # published. Add it (and `cargo deny` with a committed deny.toml) with the
-  # first crates.io release, before the first breaking 0.2 change lands.
+  # NOTE: 0.1.0 is published, so `cargo semver-checks` now has a baseline and
+  # is worth adding — but it belongs in the *release* workflow (it needs the
+  # crates.io index and is only meaningful when comparing published versions),
+  # together with `cargo deny` and a committed deny.toml. Tracked here so a
+  # future change that removes public API fails a job instead of a user.
 
   # Cross-compile checks: verify the crate compiles for targets that may
   # not have SIMD support. Running tests on a non-native target would
@@ -267,23 +352,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cross
       - name: Add targets
         run: |
           rustup target add aarch64-unknown-linux-gnu
           rustup target add riscv64gc-unknown-none-elf
           rustup target add wasm32-unknown-unknown
+          rustup target add s390x-unknown-linux-gnu
       - name: Check aarch64 (force-std, no SIMD)
-        run: cargo check --target aarch64-unknown-linux-gnu --features force-std
+        run: cargo check --locked --target aarch64-unknown-linux-gnu --features force-std
       - name: Check aarch64 (default features, NEON fallback)
-        run: cargo check --target aarch64-unknown-linux-gnu
+        run: cargo check --locked --target aarch64-unknown-linux-gnu
       - name: Check aarch64 (no-default-features, compile-time kernels only)
-        run: cargo check --target aarch64-unknown-linux-gnu --no-default-features
+        run: cargo check --locked --target aarch64-unknown-linux-gnu --no-default-features
       - name: Check riscv64 (no_std: force-std + no-default-features)
         # riscv64gc-unknown-none-elf has no std crate, so simdutf8's
         # `std` feature (runtime detection) cannot be enabled.
-        run: cargo check --target riscv64gc-unknown-none-elf --no-default-features --features force-std
+        run: cargo check --locked --target riscv64gc-unknown-none-elf --no-default-features --features force-std
       - name: Check wasm32 (no_std: force-std + no-default-features)
-        run: cargo check --target wasm32-unknown-unknown --no-default-features --features force-std
+        run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features force-std
       - name: Check wasm32 (no-default-features, no runtime detection)
-        run: cargo check --target wasm32-unknown-unknown --no-default-features
+        run: cargo check --locked --target wasm32-unknown-unknown --no-default-features
+      - name: Check s390x (big-endian)
+        # simdutf8 loads wide words; a big-endian check catches endianness
+        # assumptions cheaply (no emulator needed — `cargo check` does not link).
+        run: cargo check --locked --target s390x-unknown-linux-gnu --no-default-features --features force-std

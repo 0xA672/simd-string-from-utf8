@@ -1,5 +1,7 @@
 use criterion::{black_box, BatchSize, Criterion, Throughput};
-use simd_string_from_utf8::{from_utf8, from_utf8_simd, from_utf8_slice, from_utf8_std};
+use simd_string_from_utf8::{
+    from_utf8, from_utf8_simd, from_utf8_slice, from_utf8_slice_simd_single_pass, from_utf8_std,
+};
 
 /// Generate exactly `n` bytes of valid ASCII.
 ///
@@ -29,6 +31,26 @@ fn gen_cjk(n: usize) -> Vec<u8> {
     let unit: &[u8] = "你好世界".as_bytes();
     let reps = n / unit.len();
     unit.repeat(reps)
+}
+
+/// Generate exactly `n` bytes of CJK-dense content.
+///
+/// `gen_cjk` floors to whole 12-byte units, which yields an **empty** buffer
+/// for `n < 12`. That is harmless in the size matrix (which reports the actual
+/// length through `Throughput::Bytes`), but fatal in the short-input sweep,
+/// where the row label *is* the claim being made — `cjk_4B` was benchmarking
+/// `from_utf8(vec![])` while claiming 4 bytes, and `assert_valid` happily
+/// agreed because an empty buffer is valid UTF-8.
+///
+/// This fills whole 3-byte characters and pads the 0-2 byte remainder with
+/// ASCII, so the buffer is exactly `n` bytes and still valid UTF-8. Density is
+/// therefore "all multi-byte except the last 0-2 bytes", which is documented
+/// here rather than left implicit.
+fn gen_cjk_exact(n: usize) -> Vec<u8> {
+    let unit: &[u8] = "你".as_bytes(); // 3 bytes per character
+    let mut v = unit.repeat(n / 3);
+    v.resize(n, b'a');
+    v
 }
 
 /// Generate approximately `n` bytes of emoji, floored to whole characters.
@@ -258,6 +280,13 @@ fn bench_error_position(c: &mut Criterion) {
                 BatchSize::LargeInput,
             )
         });
+
+        // The borrowed single-pass arm: this is the API the docs recommend for
+        // invalid-heavy workloads, and until now its rejection cost was
+        // unmeasured — the two-pass story was only shown for the owned path.
+        group.bench_function(format!("slice_sp_{name}"), |b| {
+            b.iter(|| black_box(from_utf8_slice_simd_single_pass(black_box(&buf)).is_err()))
+        });
     }
     group.finish();
 }
@@ -273,7 +302,21 @@ fn bench_short_inputs(c: &mut Criterion) {
 
     for &size in sizes {
         for content in ["ascii", "cjk"] {
-            let buf = buffer_for(content, size);
+            // Exact-length buffers: this group exists to justify
+            // `MIN_SIMD_LEN`, so a row must measure exactly what its label
+            // says. (The floored generators are only safe where the reported
+            // throughput comes from the real buffer length.)
+            let buf = match content {
+                "ascii" => gen_ascii(size),
+                _ => gen_cjk_exact(size),
+            };
+            assert_eq!(
+                buf.len(),
+                size,
+                "short-input row `{content}_{size}B` must be exactly {size} bytes"
+            );
+            assert_valid(&buf);
+
             group.throughput(Throughput::Bytes(buf.len() as u64));
             let name = format!("{content}_{size}B");
 
