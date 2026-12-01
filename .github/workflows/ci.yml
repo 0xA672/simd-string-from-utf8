@@ -182,6 +182,12 @@ jobs:
       # verify-simd must stay core-only, and that combination is easiest to
       # break silently, so pin it on a target with no std at all.
       - run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features force-std,verify-simd
+      # ...and the same combination *without* force-std: that is what a no_std
+      # caller who wants SIMD plus the cross-check actually reaches for, and it
+      # is the only feature set whose `verify-simd` assertions live on the
+      # compiled-in SIMD path. It was previously never built (force-std removes
+      # the path being verified, so the combination above cannot cover it).
+      - run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features verify-simd
 
   # Compile-time kernel selection on the host, with SIMD disabled: the codegen
   # path differs from the default runtime dispatch, so run it, don't just check.

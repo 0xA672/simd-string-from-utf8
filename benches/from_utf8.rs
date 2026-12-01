@@ -5,20 +5,35 @@ use simd_string_from_utf8::{
 
 /// Generate exactly `n` bytes of valid ASCII.
 ///
-/// Uses xorshift64 (period 2^64-1) rather than an LCG, and takes the high
-/// 7 bits so the output is uniform in `0..0x80` without low-bit
-/// periodicity. Every byte is < 0x80, so a pure single-byte stream can
-/// never form a multi-byte sequence: the buffer is always valid UTF-8.
+/// Uses xorshift64 (period 2^64-1) rather than an LCG, and takes 7 bits per
+/// byte so the output is uniform in `0..0x80` without low-bit periodicity.
+/// Every byte is < 0x80, so a pure single-byte stream can never form a
+/// multi-byte sequence: the buffer is always valid UTF-8.
+///
+/// Emits one 8-byte word per xorshift step (masking each of the 8 lanes to 7
+/// bits). The previous version pushed one masked byte per step, which made the
+/// 1 MB rows ~1 M iterations of five dependent ops — pure generator cost, paid
+/// once per registered bench row but multiplied across the whole matrix. The
+/// byte stream is therefore different from the one behind earlier published
+/// numbers; the distribution is identical, and the README already says to
+/// trust the direction, not the last digit.
 fn gen_ascii(n: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(n);
     let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+    while v.len() + 8 <= n {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        // 0x7F in every lane: eight uniform 7-bit bytes, no per-byte push.
+        let word = seed & 0x7F7F_7F7F_7F7F_7F7F;
+        v.extend_from_slice(&word.to_le_bytes());
+    }
     while v.len() < n {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
         v.push(((seed >> 57) & 0x7F) as u8);
     }
-    v.truncate(n);
     v
 }
 
@@ -86,12 +101,19 @@ fn gen_mixed(n: usize) -> Vec<u8> {
 /// Varying `ratio` quantifies the cost of the std fallback pass as a
 /// function of *where* the error sits: an early error lets a fail-early
 /// validator bail immediately, a late one does not.
+///
+/// Below 12 bytes [`gen_cjk`] floors to zero whole characters and returns an
+/// **empty** buffer, which has no byte to plant `0xFF` in — the old code then
+/// returned that empty (and therefore *valid*) buffer under a label promising
+/// invalid content, so `assert_invalid` would panic in `buffer_for`. The
+/// `gen_cjk_exact` fallback keeps the row exact-length and genuinely invalid;
+/// every current call site is `n >= 16`, so this only guards future rows.
 fn gen_invalid_at(n: usize, ratio: f64) -> Vec<u8> {
-    let mut v = gen_cjk(n.max(1));
-    if !v.is_empty() {
-        let pos = ((v.len() as f64 * ratio) as usize).min(v.len() - 1);
-        v[pos] = 0xFF;
-    }
+    let n = n.max(1);
+    let mut v = if n < 12 { gen_cjk_exact(n) } else { gen_cjk(n) };
+    debug_assert!(!v.is_empty(), "an invalid row must have a byte to corrupt");
+    let pos = ((v.len() as f64 * ratio) as usize).min(v.len() - 1);
+    v[pos] = 0xFF;
     v
 }
 

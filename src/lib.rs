@@ -133,7 +133,9 @@ pub const MIN_SIMD_LEN: usize = 64;
 /// let s: String = from_utf8("你好".as_bytes().to_vec()).unwrap();
 /// assert_eq!(s, "你好");
 /// ```
-#[inline]
+// `#[inline(always)]` because this is a three-line dispatch whose entire value
+// is being folded into the caller; see the note on `from_utf8_with_threshold`.
+#[inline(always)]
 pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
     // Route through the threshold API so that the `force-std` feature is
     // honored uniformly.
@@ -156,12 +158,19 @@ pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
 /// let s = from_utf8_with_threshold(bytes, 0).unwrap();
 /// assert_eq!(s, "hi");
 /// ```
-/// `#[inline]` here is load-bearing, not decoration: `from_utf8` calls this
-/// with `MIN_SIMD_LEN` as a constant, and inlining is what lets LLVM fold
+/// `#[inline(always)]` here is load-bearing, not decoration: `from_utf8` calls
+/// this with `MIN_SIMD_LEN` as a constant, and inlining is what lets LLVM fold
 /// `bytes.len() >= min_simd_len` into a single compare on the hot dispatch
 /// path. A caller passing a runtime threshold keeps the dynamic compare, which
 /// is expected.
-#[inline]
+///
+/// It is `always`, not the plain `#[inline]` hint, on purpose: the whole
+/// small-buffer story rests on this dispatch collapsing to one compare, and
+/// `#[inline]` is only a suggestion that LLVM weighs against its inlining
+/// budget (`opt-level = z`, `panic = "abort"` profiles, or a caller that
+/// inlines enough already can all decline it). The body is ~10 lines with
+/// exactly two callers in this crate, so the binary-size risk is nil.
+#[inline(always)]
 pub fn from_utf8_with_threshold(
     bytes: Vec<u8>,
     min_simd_len: usize,
@@ -422,6 +431,12 @@ pub fn from_utf8_slice_simd(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> 
 /// Choose by workload: valid-heavy or position-insensitive callers want
 /// [`from_utf8_slice_simd`] (std's error type composes with existing code);
 /// invalid-heavy callers want this one.
+///
+/// The one-pass claim applies to default builds only: under the
+/// `verify-simd` feature a rejection additionally runs
+/// `core::str::from_utf8` to cross-check the reported `valid_up_to` /
+/// `error_len` against std, so that configuration costs two passes on
+/// rejection by design.
 ///
 /// There is deliberately no `..._with_threshold` variant: this function is
 /// already the "I measured my workload and chose the specialised trade" entry
@@ -779,7 +794,11 @@ const fn force_std_enabled() -> bool {
 /// against it for free, while acceptance-only callers must pay one extra std
 /// pass to honour `verify-simd`. Keeping it here would have double-charged
 /// the first group.
-#[inline]
+///
+/// `#[inline(always)]` rather than `#[inline]`: this is a one-line forwarder,
+/// so a call left un-inlined here would put a call instruction in front of
+/// every SIMD dispatch for no gain.
+#[inline(always)]
 fn simd_validate_compat(slice: &[u8]) -> core::result::Result<&str, simdutf8::compat::Utf8Error> {
     simdutf8::compat::from_utf8(slice)
 }

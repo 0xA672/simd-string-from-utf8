@@ -689,8 +689,16 @@ fn threshold_boundary_length_sweep() {
     // boundary. 128/256 pin the mid-size regime. Valid and invalid
     // buffers of the same length are both exercised so that the
     // accept and reject paths are checked at the switchover.
+    //
+    // The power-of-two +/- 1 lengths sit on SIMD *chunk* boundaries rather
+    // than dispatch boundaries: AVX2 processes 32 bytes per iteration, so
+    // 1024/4096/65536 end exactly on a chunk edge (tail-handling epilogue
+    // never runs) while +1 forces a 1-byte tail through it. Without these the
+    // deterministic suite only ever saw inputs of 1-8 chunks with a tail of
+    // 0-8 bytes, and per-chunk error reporting at scale was covered by the
+    // 8 KB `large_invalid_input_through_simd` case alone.
     let mut lengths: Vec<usize> = (60..=70).collect();
-    lengths.extend_from_slice(&[128, 256]);
+    lengths.extend_from_slice(&[128, 256, 1024, 1025, 4096, 4097, 65536, 65537]);
 
     for len in lengths {
         // Valid: pure ASCII of exactly `len` bytes.

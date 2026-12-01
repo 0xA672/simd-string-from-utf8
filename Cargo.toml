@@ -17,6 +17,11 @@ simdutf8 = { version = "0.1.5", default-features = false }
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
 rand = "0.8"
+# `tests/unsafe_audit.rs` lexes `src/` instead of scanning lines, so a doc
+# example or a string literal that *mentions* `unsafe fn` cannot inflate the
+# pinned count. `span-locations` is what gives tokens their source line, which
+# the failure message needs to point at the offending site.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [features]
 default = ["std"]
