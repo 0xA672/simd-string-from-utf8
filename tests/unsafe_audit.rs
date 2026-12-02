@@ -29,6 +29,14 @@
 //! are not part of the published library's safety surface (the fuzz crate is a
 //! separate manifest and never ships).
 //!
+//! One deliberate asymmetry in the `#[allow(unsafe_code)]` half of the check:
+//! that count is matched on whole *lines* (after stripping `//` comments), so
+//! an attribute written inside a `/* … */` block comment is counted anyway and
+//! the test fails with "the number of `#[allow(unsafe_code)]` attributes
+//! changed". That is the right direction to fail — a false positive is loud and
+//! trivially fixed, whereas a false negative would quietly loosen the audit —
+//! so do not "fix" it by loosening the match.
+//!
 //! The two tree-reading tests are `#[cfg_attr(miri, ignore)]` because they read
 //! the source tree with `std::fs`, which Miri forbids under its default
 //! isolation. That is intentional: skipping them is what lets `cargo +nightly
@@ -99,10 +107,13 @@ fn flatten(stream: TokenStream, out: &mut Vec<TokenTree>) {
 ///
 /// Counts the shapes that add unsafe *surface* to a crate which denies
 /// `unsafe_code`: `unsafe { … }` (any brace group), `unsafe fn`, `unsafe impl`,
-/// `unsafe trait`, and `unsafe extern` (an `unsafe extern` block is where
-/// foreign items are declared, and `unsafe extern "C" fn` is an unsafe
-/// function definition). `unsafe_code` and friends are single identifiers, so
-/// they never match.
+/// `unsafe trait`, `unsafe extern` (an `unsafe extern` block is where foreign
+/// items are declared, and `unsafe extern "C" fn` is an unsafe function
+/// definition), and the edition-2024 attribute forms `#[unsafe(no_mangle)]`,
+/// `#[unsafe(export_name = …)]`, `#[unsafe(link_section = …)]` — a
+/// parenthesized group after `unsafe`, which is the one shape that adds unsafe
+/// surface without a brace. `unsafe_code` and friends are single identifiers,
+/// so they never match.
 fn unsafe_construct_lines(source: &str, file: &Path) -> Vec<usize> {
     let stream = TokenStream::from_str(source).unwrap_or_else(|e| {
         panic!(
@@ -133,7 +144,15 @@ fn unsafe_construct_lines(source: &str, file: &Path) -> Vec<usize> {
                     "fn" | "impl" | "trait" | "extern"
                 )
             }
-            TokenTree::Group(group) => group.delimiter() == Delimiter::Brace,
+            // `unsafe(x)` is not legal in expression position, so accepting a
+            // parenthesized group has no false-positive class here: it counts
+            // only the edition-2024 attribute shape `#[unsafe(no_mangle)]`,
+            // `#[unsafe(export_name = …)]`, `#[unsafe(link_section = …)]` —
+            // all of which add unsafe surface that `deny(unsafe_code)` makes
+            // an error to write without a targeted allow.
+            TokenTree::Group(group) => {
+                matches!(group.delimiter(), Delimiter::Brace | Delimiter::Parenthesis)
+            }
             _ => false,
         };
         if is_construct {
@@ -265,8 +284,10 @@ fn audit_ignores_unsafe_in_comments_and_literals() {
 }
 
 /// The counter must still see every real shape, including the ones the old
-/// line heuristic matched only by luck (`unsafe{` with no space) and
-/// `unsafe extern`, which it matched not at all.
+/// line heuristic matched only by luck (`unsafe{` with no space),
+/// `unsafe extern`, which it matched not at all, and the edition-2024
+/// `#[unsafe(attr)]` form, which adds unsafe surface through a *parenthesized*
+/// group rather than a brace.
 #[test]
 fn audit_detects_every_unsafe_construct_shape() {
     let snippet = r#"
@@ -275,10 +296,12 @@ fn audit_detects_every_unsafe_construct_shape() {
         unsafe{trait Marker {}}
         unsafe impl Send for Marker {}
         unsafe extern "C" { fn foreign(); }
+        #[unsafe(no_mangle)] fn exported() {}
+        #[unsafe(export_name = "renamed")] static S: u8 = 0;
         const NOT_A_SITE: &str = "unsafe fn";
     "#;
     assert_eq!(
         unsafe_construct_lines(snippet, Path::new("<snippet>")),
-        vec![2, 3, 4, 5, 6]
+        vec![2, 3, 4, 5, 6, 7, 8]
     );
 }

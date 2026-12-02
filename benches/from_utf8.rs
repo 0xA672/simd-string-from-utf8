@@ -1,6 +1,7 @@
 use criterion::{black_box, BatchSize, Criterion, Throughput};
 use simd_string_from_utf8::{
     from_utf8, from_utf8_simd, from_utf8_slice, from_utf8_slice_simd_single_pass, from_utf8_std,
+    from_utf8_with_threshold,
 };
 
 /// Generate exactly `n` bytes of valid ASCII.
@@ -225,6 +226,24 @@ fn bench_from_utf8(c: &mut Criterion) {
                     || buf.clone(),
                     |v| {
                         let r = from_utf8_std(black_box(v));
+                        debug_assert!(r.is_ok() || content == "invalid");
+                        black_box(r.ok())
+                    },
+                    batch,
+                )
+            });
+
+            // The dispatcher's own decision, measurable where it *is* the whole
+            // story: `threshold0_*` forces the SIMD path at every length, so
+            // the difference against `simd_*` (which routes anything under
+            // `MIN_SIMD_LEN` to std) isolates the dispatch cost on the 16 B
+            // row, and the difference against `simd_only_*` isolates the
+            // error-construction asymmetry.
+            group.bench_function(format!("threshold0_{content}_{size_name}"), |b| {
+                b.iter_batched(
+                    || buf.clone(),
+                    |v| {
+                        let r = from_utf8_with_threshold(black_box(v), 0);
                         debug_assert!(r.is_ok() || content == "invalid");
                         black_box(r.ok())
                     },

@@ -265,10 +265,18 @@ fn simd_only_error_type_on_truncated_multibyte() {
 // T2: threshold_override_forces_simd_for_small_input
 //      Verify that from_utf8_with_threshold(bytes, 0) routes to SIMD
 //      for a small input that would normally use std.
-//      Since both paths return the same value for valid input, we
-//      verify the *behavioral* difference: from_utf8_simd (which ignores
-//      the threshold) must agree with from_utf8_with_threshold(_, 0)
-//      on a small valid input.
+//
+//      KNOWN GAP, stated plainly so nobody mistakes this for a routing pin:
+//      the public API exposes no way to observe *which* validator ran, and on
+//      input where both agree (valid ASCII) the two paths are
+//      indistinguishable. So this test asserts result equivalence, not
+//      routing: it would still pass if the dispatcher inverted its length
+//      comparison, dropped the `!` on `force_std_enabled()`, or never reached
+//      the SIMD branch. Pinning routing needs a counter compiled into the SIMD
+//      branch (a `test-hooks` feature), which is more public surface than this
+//      crate wants for one assertion; the reject-direction test below is the
+//      closest we get, since it at least exercises the SIMD reject path, and
+//      `boundary_codepoints_valid` exercises SIMD acceptance.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -699,6 +707,17 @@ fn threshold_boundary_length_sweep() {
     // 8 KB `large_invalid_input_through_simd` case alone.
     let mut lengths: Vec<usize> = (60..=70).collect();
     lengths.extend_from_slice(&[128, 256, 1024, 1025, 4096, 4097, 65536, 65537]);
+    // Miri interprets every instruction (~100-1000x slowdown) and cannot run
+    // the SIMD kernels, so each >= 4 KiB length — and each length walks the
+    // whole API matrix (three entry-point families x six thresholds x three
+    // content kinds) more than ten times — is the single largest unaccounted
+    // Miri cost in this suite. That cost scales with every length added here,
+    // and the chunk-boundary coverage at scale is exactly what the scheduled
+    // fuzz campaign covers (`-max_len=1048576`), so drop the large rows under
+    // Miri and keep them on real hardware.
+    if cfg!(miri) {
+        lengths.retain(|&len| len < 4096);
+    }
 
     for len in lengths {
         // Valid: pure ASCII of exactly `len` bytes.

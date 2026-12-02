@@ -84,15 +84,27 @@ fn step(b: u64, valid: u64, c: &mut Carries) -> bool {
     // 0xC0 / 0xC1 are structurally 2-byte leads but always overlong, and
     // 0xF5..=0xF7 are structurally 4-byte leads but index past U+10FFFF. Both
     // classes share a shape with legal leads, so they need explicit rejection.
-    if (zero_bytes(b ^ 0xC0C0_C0C0_C0C0_C0C0) | zero_bytes(b ^ 0xC1C1_C1C1_C1C1_C1C1)) & v != 0 {
-        return false;
-    }
-    if (zero_bytes(b ^ 0xF5F5_F5F5_F5F5_F5F5)
-        | zero_bytes(b ^ 0xF6F6_F6F6_F6F6_F6F6)
-        | zero_bytes(b ^ 0xF7F7_F7F7_F7F7_F7F7))
-        & v
-        != 0
-    {
+    //
+    // 0xC0/0xC1 can be matched on a masked operand, which makes the test
+    // *exact* rather than "exact up to bytes that cannot occur": `zero_bytes`
+    // also flags a byte whenever a borrow crosses into it from a zero byte
+    // below, so a plain `b ^ 0xC0` could raise a false positive on any 0x01
+    // byte. Clearing bit 0 makes every operand byte even, and an even byte is
+    // never 0x01, so no borrow chain can start. That is the same parity
+    // argument that makes the classification masks above exact, and it costs
+    // no extra ops (the `& 0xFE` is shareable with them via CSE).
+    //
+    // The SAME trick must NOT be applied to F5..=F7: `0xF4 & 0xFE == 0xF4`, so
+    // masking collapses the *valid* lead F4 (U+100000..U+10FFFF, e.g.
+    // `F4 80 80 80`) into the invalid F5 class and rejects valid input. The
+    // exhaustive harness catches it, which is how this was found. Only the
+    // pair {0xC0, 0xC1} collapses within one invalidity class; {F4..F7}
+    // straddles the boundary, so F5 stays a full-byte compare.
+    let c01 = zero_bytes((b & 0xFEFE_FEFE_FEFE_FEFE) ^ 0xC0C0_C0C0_C0C0_C0C0);
+    // F6/F7 do share a masked operand; F5 does not (see above).
+    let f567 = zero_bytes(b ^ 0xF5F5_F5F5_F5F5_F5F5)
+        | zero_bytes((b & 0xFEFE_FEFE_FEFE_FEFE) ^ 0xF6F6_F6F6_F6F6_F6F6);
+    if (c01 | f567) & v != 0 {
         return false;
     }
 
@@ -120,9 +132,25 @@ fn step(b: u64, valid: u64, c: &mut Carries) -> bool {
     // Inside the legal continuation range 0x80..=0xBF, ">= 0xA0" is exactly
     // "bit 5 set", and ">= 0x90" is exactly "bit 4 or bit 5 set" — so the four
     // special cases reduce to bit tests rather than range comparisons.
-    let has_bit5 = nonzero_bytes(b & 0x2020_2020_2020_2020) & v;
+    // Bit 5 -> bit 7 by a shift rather than via `nonzero_bytes`: for a byte
+    // whose *only* possible content in the mask is bit 5, "shift left 2" and
+    // "non-zero" are the same predicate, and the shift needs no borrow
+    // reasoning at all. `has_bit45` stays on `nonzero_bytes` — it is the OR of
+    // two lanes (bit 4 -> bit 7 is shift 3), so it has no single shift form.
+    let has_bit5 = ((b & 0x2020_2020_2020_2020) << 2) & v;
     let has_bit45 = nonzero_bytes(b & 0x3030_3030_3030_3030) & v;
 
+    // These four match on the *full* byte, so unlike the masks above they can
+    // raise a 0x01-borrow false positive (e.g. `b ^ 0xE0` yields 0x01 for an
+    // `E1` byte sitting directly above an `E0` byte). That is harmless, and
+    // deliberately NOT cleaned up: every false-positive byte is one of
+    // C1/E1/EC/F1/F5/F6/F7 — all > 0xBF — so it can never occupy a validated
+    // continuation position, and any adjacency that creates the borrow
+    // (`E0 E1`, `ED EC`, `F0 F1`, `F4 F5`) is already invalid UTF-8 in every
+    // role of those bytes. The flag therefore fires only on input that is
+    // invalid anyway; valid input is never rejected. Masking with `lead3` /
+    // `lead4` would *look* safer, fix nothing, and hide this argument from the
+    // next reader.
     let e0 = zero_bytes(b ^ 0xE0E0_E0E0_E0E0_E0E0) & v; // 3B lead, 2nd >= A0
     let ed = zero_bytes(b ^ 0xEDED_EDED_EDED_EDED) & v; // 3B surrogate edge, 2nd <= 9F
     let f0 = zero_bytes(b ^ 0xF0F0_F0F0_F0F0_F0F0) & v; // 4B lead, 2nd >= 90

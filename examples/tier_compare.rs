@@ -60,7 +60,16 @@ fn gen_invalid_at(n: usize, ratio: f64) -> Vec<u8> {
     v
 }
 
-fn min_ns<F: FnMut()>(mut f: F, iters: u32) -> f64 {
+/// Min-of-N of one call, batching small inputs so timer resolution
+/// (~20-50 ns) does not dominate.
+///
+/// Batching matters for the rows that feed the tier decision: a 256 B
+/// validation is the same order of magnitude as `Instant::now()`'s own
+/// resolution, so an unbatched timing there is a quantized lattice point
+/// rather than a measurement. `min_over` already batches; this is the single
+/// -buffer equivalent used by `report()`.
+fn min_ns<F: FnMut()>(mut f: F, iters: u32, len: usize) -> f64 {
+    let k: u32 = if len < 256 { 32 } else { 1 };
     let mut best = f64::INFINITY;
     // Warm up so the first (cold) iteration never wins the minimum.
     for _ in 0..(iters / 4).max(2) {
@@ -68,8 +77,10 @@ fn min_ns<F: FnMut()>(mut f: F, iters: u32) -> f64 {
     }
     for _ in 0..iters {
         let t = Instant::now();
-        f();
-        let ns = t.elapsed().as_nanos() as f64;
+        for _ in 0..k {
+            f();
+        }
+        let ns = t.elapsed().as_nanos() as f64 / f64::from(k);
         if ns < best {
             best = ns;
         }
@@ -83,12 +94,14 @@ fn report(label: &str, buf: &[u8], iters: u32) {
             black_box(simdutf8::basic::from_utf8(black_box(buf)).is_ok());
         },
         iters,
+        buf.len(),
     );
     let compat = min_ns(
         || {
             black_box(simdutf8::compat::from_utf8(black_box(buf)).is_ok());
         },
         iters,
+        buf.len(),
     );
     let valid = std::str::from_utf8(buf).is_ok();
     println!(
@@ -108,8 +121,14 @@ fn report(label: &str, buf: &[u8], iters: u32) {
 /// threshold `T` a `basic`-first accept path for the position-discarding APIs
 /// might be a net win. Adoption criterion (set before measuring): a stable
 /// >= 2% `compat/basic` ratio across at least three consecutive size bands.
+///
+/// The `invalid@1%` rows exist because the decision cannot be made from valid
+/// data alone: `compat` fails early and `basic` scans the whole buffer, so the
+/// crossover for reject-heavy callers sits somewhere else entirely. Measuring
+/// only "valid input" is what made the original table look like a pure
+/// throughput question.
 fn size_sweep() {
-    println!("\n=== tier x size sweep (valid input) ===");
+    println!("\n=== tier x size sweep (valid input, plus invalid@1%) ===");
     println!(
         "{:>9} {:>6} {:>11} {:>11} {:>8}",
         "size", "kind", "basic", "compat", "c/b"
@@ -130,10 +149,15 @@ fn size_sweep() {
     ];
     for &n in SIZES {
         // Four buffers per size so the measured call is not loop-invariant.
-        for kind in ["ascii", "cjk"] {
+        for kind in ["ascii", "cjk", "invalid@1%"] {
             let bufs: Vec<Vec<u8>> = (0..4u64)
                 .map(|slot| match kind {
                     "ascii" => gen_ascii(n, 0x1234_5678_9ABC_DEF0 ^ slot.wrapping_mul(0x9E37_79B9)),
+                    // Vary the plant position per slot so the buffers stay
+                    // distinct (the rotation exists to defeat loop-invariance)
+                    // while every one of them fails at ~1% into the buffer —
+                    // i.e. `compat` fails early and `basic` does not.
+                    "invalid@1%" => gen_invalid_at(n, 0.01 + 0.01 * slot as f64),
                     _ => gen_cjk(n, slot),
                 })
                 .collect();

@@ -114,6 +114,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --features verify-simd
+      # The cross-check assertions are plain `assert!`s that are intended to
+      # run optimized too (`cargo bench --features verify-simd` is documented
+      # as meaningful), so exercise that configuration rather than leaving it
+      # to users.
+      - run: cargo test --locked --features verify-simd --release
 
   # The dispatch story has three kernels, but CI otherwise only *executes*
   # AVX2 (x86 runners) and NEON (Apple Silicon). With `--no-default-features`
@@ -121,21 +126,39 @@ jobs:
   # target features decide which kernel runs: a plain x86-64 baseline gives
   # the scalar fallback, `+sse4.2` gives that kernel, `+avx2` gives AVX2.
   # These configurations were previously compile-checked at best — never run.
+  #
+  # A matrix, not three sequential steps: each RUSTFLAGS combination has its
+  # own fingerprint, so one shared cache entry made every step evict the
+  # previous build and recompile the whole dependency tree — three times
+  # inside a 20-minute budget. Separate `shared-key`s keep all three warm.
   test-kernels:
     timeout-minutes: 20
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: Scalar fallback (baseline x86-64, no runtime detection)
+            key: kernel-scalar
+            flags: ""
+          - kernel: SSE4.2 (compile-time selected)
+            key: kernel-sse42
+            flags: "-C target-feature=+sse4.2"
+          - kernel: AVX2 (compile-time selected)
+            key: kernel-avx2
+            flags: "-C target-feature=+avx2"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Scalar fallback kernel (baseline x86-64, no runtime detection)
+        with:
+          shared-key: ${{ matrix.key }}
+      - name: ${{ matrix.kernel }}
         run: cargo test --locked --no-default-features
-      - name: SSE4.2 kernel (compile-time selected)
-        run: RUSTFLAGS="-C target-feature=+sse4.2" cargo test --locked --no-default-features
-      - name: AVX2 kernel (compile-time selected)
-        run: RUSTFLAGS="-C target-feature=+avx2" cargo test --locked --no-default-features
+        env:
+          RUSTFLAGS: ${{ matrix.flags }}
 
   msrv:
     timeout-minutes: 15

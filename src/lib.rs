@@ -67,7 +67,11 @@
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
-#![warn(missing_docs)]
+// `deny`, not `warn`: this crate's ethos is enforcement over intention, and an
+// undocumented public item is the same class of failure as an unsafe block
+// without its SAFETY argument. `cargo doc`-based CI would catch it too, but
+// failing at `cargo check` is where it belongs.
+#![deny(missing_docs)]
 // SAFETY: This crate confines all `unsafe` blocks to calls to
 // `String::from_utf8_unchecked`, each immediately following a full
 // validation of the identical byte range (the borrowed paths need no
@@ -85,11 +89,20 @@
 //   was verified against rustc, not assumed. The alternatives would be a
 //   separate workspace crate purely to hold two call sites, which this
 //   crate is not worth.
-// * The real enforcement is therefore `tests/unsafe_audit.rs`, which
-//   `include_str!`s every source file and fails if the number of `unsafe`
-//   blocks or `#[allow(unsafe_code)]` attributes changes. It runs on every
-//   `cargo test` and under Miri, so adding a third site breaks CI loudly
-//   instead of silently widening the audit scope.
+// * The real enforcement is therefore `tests/unsafe_audit.rs`, which reads
+//   every `.rs` file under `src/` with `std::fs` at test time, lexes it with
+//   `proc_macro2` (so comments and string literals cannot contribute a
+//   construct), and fails if the number of `unsafe` constructs or
+//   `#[allow(unsafe_code)]` attributes changes. Adding a third site therefore
+//   breaks CI loudly instead of silently widening the audit scope.
+//
+//   It runs on every native `cargo test` job. Under Miri the two
+//   tree-reading tests are skipped, because Miri forbids filesystem access in
+//   its default isolation — and skipping them is what lets the Miri job run
+//   *without* `force-std`, so the two `unsafe` conversions are actually
+//   executed under the UB checker rather than routed around. The split is
+//   therefore: the count invariant is enforced by the non-Miri jobs, the
+//   conversions themselves by Miri.
 #![deny(unsafe_code)]
 extern crate alloc;
 
